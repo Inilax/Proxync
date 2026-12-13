@@ -31,6 +31,7 @@ jobs:
         with:
           filters: |
             frontend:
+              - '.github/workflows/ci.yml'
               - 'packages/desktop/src/**'
               - 'packages/desktop/public/**'
               - 'packages/desktop/index.html'
@@ -40,6 +41,7 @@ jobs:
               - 'package.json'
               - 'package-lock.json'
             backend:
+              - '.github/workflows/ci.yml'
               - 'packages/core/**'
               - 'packages/cli/**'
               - 'packages/desktop/src-tauri/**'
@@ -116,12 +118,12 @@ jobs:
 
       - name: Run Core Tests
         working-directory: packages/core
-        run: cargo test
+        run: cargo test --locked
 
       - name: Run CLI Tests
         working-directory: packages/cli
-        run: cargo test
+        run: cargo test --locked
 
       - name: Run Desktop Backend Tests
         working-directory: ${{ env.PKG_DIR }}/src-tauri
-        run: cargo test
+        run: cargo test --locked
