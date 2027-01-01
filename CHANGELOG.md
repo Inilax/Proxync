@@ -2,6 +2,21 @@
 
 All notable changes to the Proxync workspace studio project are documented here.
 
+## [chore/sync-npm-deps-from-381] - 2027-01-01 (Sync Desktop npm Dependencies and Root Lockfile)
+- **Summary**:
+  - **Desktop npm Dependency Upgrades (`packages/desktop/package.json`)**: Applied the 7 updates from Dependabot PR #381 (`@tauri-apps/api` `^2.13.0`, `@tauri-apps/plugin-dialog` `^2.9.0`, `@tauri-apps/cli` `^2.13.1`, `@types/react` `^19.3.4`, `@vitejs/plugin-react` `^6.3.1`, `typescript` `~7.1.2`, `vite` `^8.4.4`), superseding both PR #381 and PR #378 (`vite 8.3.7` targeting `main`).
+  - **Root Lockfile Synchronization (`package-lock.json`)**: Regenerated the root npm workspaces lockfile via `npm install` so `npm ci` passes cleanly in CI following PR #374's `.github/dependabot.yml` fix.
+- **Modified Files**:
+  - `packages/desktop/package.json`
+  - `package-lock.json`
+  - `CHANGELOG.md`
+- **Verification**:
+  - `npm install` (root): 0 vulnerabilities.
+  - `tsc -p packages/desktop/tsconfig.json --noEmit` & `npm --prefix packages/desktop run build`: passed cleanly (`vite v8.4.6`, 0 errors).
+  - `npm ci --dry-run` (root): passed cleanly.
+
+---
+
 ## [fix/cookie-security-and-lockfile-sync] - 2026-12-13 (Cookie 0.18.3 Upgrade, Cross-Crate sha2 0.11.3 Sync, and Dependabot/CI Hardening)
 - **Summary**:
   - **Cookie 0.18.3 Upgrade (`packages/desktop/src-tauri/Cargo.lock`)**: Upgraded transitive `cookie` from `0.18.2` to `0.18.3` (`GHSA-8wcq-xq25-7fhm` — uses OS RNG nonces for private cookies; `private` feature is unused in Proxync) directly on `develop`, replacing PR #360 which was branched off `main`.
