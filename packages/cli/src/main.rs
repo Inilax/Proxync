@@ -489,6 +489,16 @@ mod tests {
     }
 
     #[test]
+    fn test_preprocess_cli_args_route_flag_routes_to_tunnel() {
+        let raw = vec!["proxync".into(), "--route".into(), "/api:8080".into(), "--route".into(), "/:3000".into()];
+        let processed = preprocess_cli_args(raw);
+        assert_eq!(processed, vec!["proxync", "tunnel", "--route", "/api:8080", "--route", "/:3000"]);
+
+        let raw_eq = vec!["proxync".into(), "--route=/api:8080".into()];
+        assert_eq!(preprocess_cli_args(raw_eq), vec!["proxync", "tunnel", "--route=/api:8080"]);
+    }
+
+    #[test]
     fn test_percent_decode_basic_and_spaces() {
         use crate::commands::serve::percent_decode;
         assert_eq!(percent_decode("hello%20world"), "hello world");

@@ -331,9 +331,10 @@ pub fn preprocess_cli_args(raw_args: Vec<String>) -> Vec<String> {
     let has_subcommand = args.iter().skip(1).any(|a| known_subcommands.contains(&a.as_str()));
 
     if !has_subcommand && args.len() > 1 {
-        // Check if any argument is a port number (handles 'proxync 3000', 'proxync -d 3000', 'proxync 3000 --help')
+        // Check if any argument is a port number or --route flag (handles 'proxync 3000', 'proxync -d 3000', 'proxync --route /api:8080')
         let port_arg = args.iter().skip(1).find(|a| !a.starts_with('-') && a.parse::<u16>().is_ok());
-        if port_arg.is_some() {
+        let has_route_flag = args.iter().skip(1).any(|a| a == "--route" || a.starts_with("--route="));
+        if port_arg.is_some() || has_route_flag {
             args.insert(1, "tunnel".to_string());
         } else {
             let is_help_or_version = args.iter().skip(1).any(|a| a == "-h" || a == "--help" || a == "-V" || a == "--version");

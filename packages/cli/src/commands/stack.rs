@@ -1,6 +1,6 @@
 use crate::args::{Provider, StackArgs};
 use crate::ui::{
-    parse_duration_to_secs, print_hotkey_bar, SessionStats,
+    parse_duration_to_secs, SessionStats,
 };
 use proxync_core::events::{create_event_channel, ProxyncEvent};
 use serde::{Deserialize, Serialize};
@@ -31,9 +31,12 @@ pub async fn handle_stack(args: StackArgs) -> Result<(), Box<dyn std::error::Err
 
     if !args.services.is_empty() {
         for s in &args.services {
-            if let Some((name, port_str)) = s.split_once(':') {
+            if let Some((name, port_str)) = s.rsplit_once(':') {
                 let port: u16 = port_str.trim().parse()
                     .map_err(|_| format!("Invalid port in service '{}': '{}' is not a number", s, port_str))?;
+                if port == 0 {
+                    return Err(format!("Invalid port 0 in service '{}'. Port must be 1..=65535.", s).into());
+                }
                 services.push(StackServiceConfig {
                     name: name.trim().to_string(),
                     port,
@@ -66,28 +69,43 @@ pub async fn handle_stack(args: StackArgs) -> Result<(), Box<dyn std::error::Err
             let content = std::fs::read_to_string(p)?;
             println!("\x1b[90mLoaded stack configuration from {}\x1b[0m", p);
             // Flexible JSON parser: supports {"services": [...]}, [{...}], or {"web": 3000}
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(arr) = val.get("services").and_then(|v| v.as_array()) {
-                    for item in arr {
-                        if let (Some(name), Some(port)) = (item.get("name").and_then(|v| v.as_str()), item.get("port").and_then(|v| v.as_u64())) {
-                            let auth = item.get("basic_auth").and_then(|v| v.as_str()).map(|s| s.to_string()).or_else(|| args.basic_auth.clone());
-                            services.push(StackServiceConfig { name: name.to_string(), port: port as u16, basic_auth: auth });
+            let val: serde_json::Value = serde_json::from_str(&content)
+                .map_err(|e| format!("Failed to parse stack config '{}': {}", p, e))?;
+            if let Some(arr) = val.get("services").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let (Some(name), Some(port)) = (item.get("name").and_then(|v| v.as_str()), item.get("port").and_then(|v| v.as_u64())) {
+                        if !(1..=65535).contains(&port) {
+                            return Err(format!("Invalid port {} for service '{}' in {}. Must be 1..=65535.", port, name, p).into());
                         }
-                    }
-                } else if let Some(arr) = val.as_array() {
-                    for item in arr {
-                        if let (Some(name), Some(port)) = (item.get("name").and_then(|v| v.as_str()), item.get("port").and_then(|v| v.as_u64())) {
-                            let auth = item.get("basic_auth").and_then(|v| v.as_str()).map(|s| s.to_string()).or_else(|| args.basic_auth.clone());
-                            services.push(StackServiceConfig { name: name.to_string(), port: port as u16, basic_auth: auth });
-                        }
-                    }
-                } else if let Some(map) = val.as_object() {
-                    for (k, v) in map {
-                        if let Some(port) = v.as_u64() {
-                            services.push(StackServiceConfig { name: k.clone(), port: port as u16, basic_auth: args.basic_auth.clone() });
-                        }
+                        let auth = item.get("basic_auth").and_then(|v| v.as_str()).map(|s| s.to_string()).or_else(|| args.basic_auth.clone());
+                        services.push(StackServiceConfig { name: name.to_string(), port: port as u16, basic_auth: auth });
                     }
                 }
+            } else if let Some(arr) = val.as_array() {
+                for item in arr {
+                    if let (Some(name), Some(port)) = (item.get("name").and_then(|v| v.as_str()), item.get("port").and_then(|v| v.as_u64())) {
+                        if !(1..=65535).contains(&port) {
+                            return Err(format!("Invalid port {} for service '{}' in {}. Must be 1..=65535.", port, name, p).into());
+                        }
+                        let auth = item.get("basic_auth").and_then(|v| v.as_str()).map(|s| s.to_string()).or_else(|| args.basic_auth.clone());
+                        services.push(StackServiceConfig { name: name.to_string(), port: port as u16, basic_auth: auth });
+                    }
+                }
+            } else if let Some(map) = val.as_object() {
+                for (k, v) in map {
+                    if let Some(port) = v.as_u64() {
+                        if !(1..=65535).contains(&port) {
+                            return Err(format!("Invalid port {} for service '{}' in {}. Must be 1..=65535.", port, k, p).into());
+                        }
+                        services.push(StackServiceConfig { name: k.clone(), port: port as u16, basic_auth: args.basic_auth.clone() });
+                    }
+                }
+            }
+            if services.is_empty() {
+                return Err(format!(
+                    "Stack config '{}' contained no valid services. Expected {{\"services\": [{{\"name\": \"web\", \"port\": 3000}}]}}, [{{...}}], or {{\"web\": 3000}}.",
+                    p
+                ).into());
             }
         }
 
@@ -163,6 +181,15 @@ pub async fn handle_stack(args: StackArgs) -> Result<(), Box<dyn std::error::Err
 
     // ── Unified Path Routing Mode ──────────────────────────────────────────
     if args.unified {
+        if let Some(svc) = services.iter().find(|s| s.basic_auth.is_some() && s.basic_auth != args.basic_auth) {
+            eprintln!(
+                "\x1b[1;31m[!] Error: Service '{}' defines per-service basic_auth, which is not supported in --unified mode.\x1b[0m",
+                svc.name
+            );
+            eprintln!("    Run without \x1b[1m--unified\x1b[0m for per-service auth, or pass a shared \x1b[1m--basic-auth USER:PASS\x1b[0m.");
+            return Err(format!("Per-service basic_auth on '{}' is unsupported in --unified mode.", svc.name).into());
+        }
+
         let mut routes: Vec<String> = Vec::new();
         for (i, s) in services.iter().enumerate() {
             let prefix = if s.name.starts_with('/') {
@@ -178,7 +205,7 @@ pub async fn handle_stack(args: StackArgs) -> Result<(), Box<dyn std::error::Err
         println!("\x1b[1;36m==> Launching Unified Proxync Stack ({} services on a single tunnel URL)...\x1b[0m", services.len());
         println!("    Routes:");
         for r in &routes {
-            if let Some((pfx, pt)) = r.split_once(':') {
+            if let Some((pfx, pt)) = r.rsplit_once(':') {
                 println!("      \x1b[36m{:<12}\x1b[0m → http://localhost:{}", pfx, pt);
             }
         }
@@ -204,6 +231,18 @@ pub async fn handle_stack(args: StackArgs) -> Result<(), Box<dyn std::error::Err
 
     // ── 3. Pre-flight verification for all services ─────────────────────────
     if !args.force {
+        if let Ok(procs) = proxync_core::recon::scan_processes(false).await {
+            for s in &services {
+                if let Some(proc) = procs.iter().find(|p| p.port == s.port) {
+                    let fw = proc.framework.as_deref().unwrap_or(&proc.name).to_lowercase();
+                    if fw.contains("vite") {
+                        eprintln!("\x1b[1;31m[!] Error: Vite dev servers (detected on port {}) are not currently supported for public tunneling.\x1b[0m", s.port);
+                        eprintln!("    Tip: Use --force to bypass this restriction if you wish to proceed anyway.");
+                        return Err("Vite dev servers are not currently supported.".into());
+                    }
+                }
+            }
+        }
         for s in &services {
             if let Ok(false) = proxync_core::recon::probe_port(s.port).await {
                 eprintln!("\x1b[1;31m[!] Error: Local service '{}' on port {} is inactive.\x1b[0m", s.name, s.port);
@@ -276,16 +315,36 @@ pub async fn handle_stack(args: StackArgs) -> Result<(), Box<dyn std::error::Err
             Err(_) => s.port,
         };
 
-        // Open public tunnel
+        // Open public tunnel (rollback previously started services on failure)
         let public_url = match args.provider {
             Provider::Cloudflare => {
-                proxync_core::tunnel::open_cloudflare_tunnel(event_tx.clone(), tunnel_id.clone(), proxy_port).await
-                    .map_err(|e| format!("Failed to open Cloudflare tunnel for '{}': {}", s.name, e))?
+                match proxync_core::tunnel::open_cloudflare_tunnel(event_tx.clone(), tunnel_id.clone(), proxy_port).await {
+                    Ok(url) => url,
+                    Err(e) => {
+                        let _ = proxync_core::proxy::stop_proxy(Some(s.port)).await;
+                        for act in &active_services {
+                            let _ = proxync_core::registry::unregister_tunnel(&act.tunnel_id);
+                            let _ = proxync_core::tunnel::close_tunnel(act.tunnel_id.clone(), Some(act.port)).await;
+                            let _ = proxync_core::proxy::stop_proxy(Some(act.port)).await;
+                        }
+                        return Err(format!("Failed to open Cloudflare tunnel for '{}': {}", s.name, e).into());
+                    }
+                }
             }
             Provider::Native => {
                 let sub = "auto".to_string();
-                proxync_core::tunnel::open_native_tunnel(event_tx.clone(), tunnel_id.clone(), proxy_port, sub).await
-                    .map_err(|e| format!("Failed to open Native tunnel for '{}': {}", s.name, e))?
+                match proxync_core::tunnel::open_native_tunnel(event_tx.clone(), tunnel_id.clone(), proxy_port, sub).await {
+                    Ok(url) => url,
+                    Err(e) => {
+                        let _ = proxync_core::proxy::stop_proxy(Some(s.port)).await;
+                        for act in &active_services {
+                            let _ = proxync_core::registry::unregister_tunnel(&act.tunnel_id);
+                            let _ = proxync_core::tunnel::close_tunnel(act.tunnel_id.clone(), Some(act.port)).await;
+                            let _ = proxync_core::proxy::stop_proxy(Some(act.port)).await;
+                        }
+                        return Err(format!("Failed to open Native tunnel for '{}': {}", s.name, e).into());
+                    }
+                }
             }
             Provider::Relay => {
                 format!("ws://relay/{}", tunnel_id)
@@ -337,8 +396,7 @@ pub async fn handle_stack(args: StackArgs) -> Result<(), Box<dyn std::error::Err
         println!("  Auto-Expiry  : \x1b[1;33m{}\x1b[0m", exp);
     }
 
-    println!("\nStreaming live multi-service traffic. Press \x1b[1mCtrl+C\x1b[0m to close entire stack.");
-    print_hotkey_bar(true);
+    println!("\nStreaming live multi-service traffic. Press \x1b[1mCtrl+C\x1b[0m to close entire stack.\n");
 
     // Map port -> service name for enriched terminal logs
     let port_to_name: HashMap<u16, String> = active_services.iter().map(|s| (s.port, s.name.clone())).collect();

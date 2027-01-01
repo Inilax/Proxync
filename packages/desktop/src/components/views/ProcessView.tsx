@@ -113,16 +113,17 @@ export function ProcessView({
   const [confirmStopStack, setConfirmStopStack] = useState(false);
 
   const isPrimary = tunnel?.localPort === processLike.port;
-  const isSecondary = Boolean(tunnel && !isPrimary && tunnel.routes?.some((r) => r.split(':').pop() === String(processLike.port)));
+  const isSecondary = Boolean(tunnel && !isPrimary && tunnel.routes?.some((r) => r.slice(r.lastIndexOf(':') + 1) === String(processLike.port)));
   const isTunnelOpen = (isPrimary || isSecondary) && (tunnel?.status === 'ACTIVE' || tunnel?.status === 'STANDBY');
-  const isActive = (isPrimary || isSecondary) && tunnel?.status === 'ACTIVE';
-  const isStandby = (isPrimary || isSecondary) && tunnel?.status === 'STANDBY';
+  const isPortOffline = Boolean(tunnel && (tunnel.status === 'STANDBY' || tunnel.offlinePorts?.includes(processLike.port)));
+  const isActive = isTunnelOpen && !isPortOffline;
+  const isStandby = isTunnelOpen && isPortOffline;
 
-  const matchingRoute = tunnel?.routes?.find((r) => r.split(':').pop() === String(processLike.port));
-  const routePrefix = matchingRoute ? matchingRoute.split(':')[0] : '';
+  const matchingRoute = tunnel?.routes?.find((r) => r.slice(r.lastIndexOf(':') + 1) === String(processLike.port));
+  const routePrefix = matchingRoute ? matchingRoute.slice(0, matchingRoute.lastIndexOf(':')) : '';
   const cleanPrefix = routePrefix ? (routePrefix.startsWith('/') ? routePrefix : `/${routePrefix}`) : '';
   const displayPublicUrl = tunnel?.publicUrl
-    ? (isSecondary && cleanPrefix && cleanPrefix !== '/' ? `${tunnel.publicUrl.replace(/\/+$/, '')}${cleanPrefix}` : tunnel.publicUrl)
+    ? (cleanPrefix && cleanPrefix !== '/' ? `${tunnel.publicUrl.replace(/\/+$/, '')}${cleanPrefix}` : tunnel.publicUrl)
     : '';
 
   return (
@@ -429,7 +430,9 @@ export function ProcessView({
                         <div className="flex flex-wrap items-center gap-1.5 mt-2">
                           <span className="text-[10px] font-mono uppercase text-primary font-bold">Routes:</span>
                           {tunnel.routes.map((rt) => {
-                            const [pfx, pt] = rt.split(':');
+                            const sep = rt.lastIndexOf(':');
+                            const pfx = sep >= 0 ? rt.slice(0, sep) : rt;
+                            const pt = sep >= 0 ? rt.slice(sep + 1) : '';
                             const isCurrent = Number(pt) === processLike.port;
                             return (
                               <span

@@ -1353,10 +1353,12 @@ export default function App() {
 
         const portNum = payload.port || currentActiveTunnel?.localPort || currentSelectedProcess?.port || undefined;
 
-        // Resolve matching tunnel and process dynamically
+        // Resolve matching tunnel and process dynamically (including secondary routed ports)
+        const portInTunnel = (t: Tunnel, p: number) =>
+          t.localPort === p || Boolean(t.routes?.some((r) => r.slice(r.lastIndexOf(':') + 1) === String(p)));
         const matchingTunnel = currentTunnels.find(
-          (t) => (payload.tunnelId && t.id === payload.tunnelId) || (portNum && t.localPort === portNum && (t.status === 'ACTIVE' || t.status === 'STANDBY'))
-        ) || (currentActiveTunnel?.localPort === portNum ? currentActiveTunnel : null);
+          (t) => (payload.tunnelId && t.id === payload.tunnelId) || (portNum && (t.status === 'ACTIVE' || t.status === 'STANDBY') && portInTunnel(t, portNum))
+        ) || (currentActiveTunnel && portNum && portInTunnel(currentActiveTunnel, portNum) ? currentActiveTunnel : null);
 
         const matchingProcess = currentProcesses.find((p) => portNum && p.port === portNum) || (currentSelectedProcess?.port === portNum ? currentSelectedProcess : null);
 
@@ -1493,8 +1495,23 @@ export default function App() {
       const uStatus = await listen<{ port: number; status: 'ACTIVE' | 'STANDBY'; tunnelId?: string }>('tunnel:status-changed', (event) => {
         const { port, status, tunnelId } = event.payload;
         logApp('TUNNEL', status === 'STANDBY' ? 'WARN' : 'INFO', `Tunnel on port :${port} status changed to ${status}`);
-        setTunnels((current) => current.map((t) => (t.localPort === port || (tunnelId && t.id === tunnelId)) ? { ...t, status } : t));
-        setActiveTunnel((current) => (current && (current.localPort === port || (tunnelId && current.id === tunnelId))) ? { ...current, status } : current);
+        const updateTunnelHealth = (t: Tunnel): Tunnel => {
+          const matches = t.localPort === port
+            || Boolean(tunnelId && t.id === tunnelId)
+            || Boolean(t.routes?.some((r) => r.slice(r.lastIndexOf(':') + 1) === String(port)));
+          if (!matches) return t;
+          const prevOffline = t.offlinePorts ?? [];
+          const nextOffline = status === 'STANDBY'
+            ? (prevOffline.includes(port) ? prevOffline : [...prevOffline, port])
+            : prevOffline.filter((p) => p !== port);
+          const routePorts = t.routes && t.routes.length > 0
+            ? Array.from(new Set(t.routes.map((r) => Number(r.slice(r.lastIndexOf(':') + 1))).filter((p) => Number.isInteger(p) && p > 0)))
+            : [t.localPort];
+          const allOffline = routePorts.every((p) => nextOffline.includes(p));
+          return { ...t, status: allOffline ? 'STANDBY' : 'ACTIVE', offlinePorts: nextOffline };
+        };
+        setTunnels((current) => current.map(updateTunnelHealth));
+        setActiveTunnel((current) => current ? updateTunnelHealth(current) : current);
         if (status === 'STANDBY') {
           showToast(`Local server on :${port} stopped — tunnel in standby mode (URL preserved)`, 'warning');
         } else if (status === 'ACTIVE') {
@@ -1817,8 +1834,29 @@ export default function App() {
     return tunnels.find(
       (t) =>
         (t.status === 'ACTIVE' || t.status === 'STANDBY') &&
-        (t.localPort === port || t.routes?.some((r) => r.split(':').pop() === String(port)))
+        (t.localPort === port || t.routes?.some((r) => r.slice(r.lastIndexOf(':') + 1) === String(port)))
     );
+  }
+
+  function validateStackPorts(primary: ProcessCandidate, routes?: string[]): { ports: number[]; blocked?: string } {
+    const routePorts = (routes ?? [])
+      .map((r) => Number(r.slice(r.lastIndexOf(':') + 1)))
+      .filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
+    const ports = Array.from(new Set([primary.port, ...routePorts]));
+    for (const p of ports) {
+      const existingActive = findExistingTunnelForPort(p);
+      if (existingActive) {
+        return { ports, blocked: `Tunnel is already active for port ${p} (${existingActive.publicUrl}). Stop the existing tunnel first.` };
+      }
+      if (spawningPorts.includes(p) || sharingPort === p) {
+        return { ports, blocked: `A tunnel is currently launching for port ${p}. Please wait...` };
+      }
+      const proc = p === primary.port ? primary : processes.find((item) => item.port === p);
+      if (proc && isViteProcess(proc)) {
+        return { ports, blocked: `⚠️ Sharing Vite dev servers (detected on port :${p}) over public tunnel is currently under development.` };
+      }
+    }
+    return { ports };
   }
 
   async function initiatePublicShare(process: ProcessCandidate) {
@@ -1917,38 +1955,35 @@ export default function App() {
     return { proxyPort, proxyFailed };
   }
 
-  async function shareProcessCloudflare(process: ProcessCandidate, basicAuth?: BasicAuthConfig, routes?: string[]) {
-    if (!activeWorkspace) return;
-    const existingActive = findExistingTunnelForPort(process.port);
-    if (existingActive) {
-      showToast(`Tunnel is already active for port ${process.port} (${existingActive.publicUrl}). Stop the existing tunnel first.`, 'warning');
-      setActiveTunnel(existingActive);
-      setSelectedProcessId(process.id);
-      return;
-    }
-    if (spawningPorts.includes(process.port) || sharingPort === process.port) {
-      showToast(`A tunnel is currently launching for port ${process.port}. Please wait...`, 'info');
-      return;
+  async function shareProcessCloudflare(process: ProcessCandidate, basicAuth?: BasicAuthConfig, routes?: string[]): Promise<boolean> {
+    if (!activeWorkspace) return false;
+    const { ports: portsToCheck, blocked } = validateStackPorts(process, routes);
+    if (blocked) {
+      showToast(blocked, 'warning');
+      const existingActive = findExistingTunnelForPort(process.port);
+      if (existingActive) {
+        setActiveTunnel(existingActive);
+        setSelectedProcessId(process.id);
+      }
+      return false;
     }
 
-    const isLive = await verifyPortIsLive(process.port);
-    if (!isLive) {
-      showToast(`⚠️ Port :${process.port} is offline. Please start your local server on port ${process.port} before creating a Cloudflare tunnel.`, 'warning');
-      void discoverProcesses(true, true);
-      return;
+    for (const p of portsToCheck) {
+      const isLive = await verifyPortIsLive(p);
+      if (!isLive) {
+        showToast(`⚠️ Port :${p} is offline. Please start your local server on port ${p} before creating a Cloudflare tunnel.`, 'warning');
+        void discoverProcesses(true, true);
+        return false;
+      }
     }
 
     const isConnected = await checkRealInternetConnection();
     if (!isConnected) {
       showToast('⚠️ No internet connection detected. Cloudflare Tunnel requires an active internet connection. Please connect to the internet and try again.', 'error');
-      return;
+      return false;
     }
     if (!process.directory || process.directory === 'unknown') {
       void refreshProcessDirectory(process);
-    }
-    if (isViteProcess(process)) {
-      showToast('⚠️ Sharing Vite dev servers over public tunnel is currently under development.', 'warning');
-      return;
     }
     addSpawningPort(process.port);
     setProcesses((curr) => [process, ...curr.filter((p) => p.id !== process.id)]);
@@ -1958,10 +1993,12 @@ export default function App() {
     updateActiveWorkspace((ws) => ({ ...ws, profiles: upsertProfile(ws.profiles, process, starterScan.length), selectedProfileId: makeProfileId(process), languageHint: detectLanguageLabel(process) }));
 
     const targetWorkspaceId = activeWorkspace.remoteWorkspaceId || activeWorkspace.id;
+    let createdTunnelId: string | null = null;
 
     try {
       localStorage.setItem('proxync_workspace', targetWorkspaceId);
       const tunnel = await api.tunnels.create(targetWorkspaceId, process.port, 'http', undefined);
+      createdTunnelId = tunnel.id;
       const basicAuthHeader = formatBasicAuthHeader(basicAuth);
       const { proxyPort, proxyFailed } = await startProxyOrPathRouter(process.port, basicAuthHeader, routes);
       let effectiveBasicAuth = basicAuth;
@@ -1997,9 +2034,15 @@ export default function App() {
       logApp('TUNNEL', 'INFO', `Cloudflare Tunnel online: ${cfTunnelUrl} (Port :${process.port})`);
       showToast(`Cloudflare Tunnel is active! URL: ${cfTunnelUrl}`, 'success');
       updateActiveWorkspace((ws) => ({ ...ws, profiles: ws.profiles.map((p) => p.id === makeProfileId(process) ? { ...p, lastSharedAt: new Date().toISOString(), lastTunnelUrl: cfTunnelUrl } : p) }));
+      return true;
     } catch (error) {
+      if (createdTunnelId) {
+        await invoke('close_tunnel', { tunnelId: createdTunnelId, localPort: process.port }).catch(() => undefined);
+        await api.tunnels.close(targetWorkspaceId, createdTunnelId).catch(() => undefined);
+      }
       logApp('TUNNEL', 'ERROR', `Failed to open Cloudflare Tunnel on port :${process.port}`, error);
       showToast(error instanceof Error ? error.message : String(error), 'error');
+      return false;
     }
     finally { removeSpawningPort(process.port); }
   }
@@ -2013,30 +2056,26 @@ export default function App() {
     return `${prefix}-${rand}`;
   }
 
-  async function shareProcessNative(process: ProcessCandidate, basicAuth?: BasicAuthConfig, routes?: string[]) {
-    if (!activeWorkspace) return;
-    const existingActive = findExistingTunnelForPort(process.port);
-    if (existingActive) {
-      showToast(`Tunnel is already active for port ${process.port} (${existingActive.publicUrl}). Stop the existing tunnel first.`, 'warning');
-      setActiveTunnel(existingActive);
-      setSelectedProcessId(process.id);
-      return;
-    }
-    if (spawningPorts.includes(process.port) || sharingPort === process.port) {
-      showToast(`A tunnel is currently launching for port ${process.port}. Please wait...`, 'info');
-      return;
-    }
-
-    const isLive = await verifyPortIsLive(process.port);
-    if (!isLive) {
-      showToast(`⚠️ Port :${process.port} is offline or not running. Please start your local server on port ${process.port} before sharing.`, 'warning');
-      void discoverProcesses(true, true);
-      return;
+  async function shareProcessNative(process: ProcessCandidate, basicAuth?: BasicAuthConfig, routes?: string[]): Promise<boolean> {
+    if (!activeWorkspace) return false;
+    const { ports: portsToCheck, blocked } = validateStackPorts(process, routes);
+    if (blocked) {
+      showToast(blocked, 'warning');
+      const existingActive = findExistingTunnelForPort(process.port);
+      if (existingActive) {
+        setActiveTunnel(existingActive);
+        setSelectedProcessId(process.id);
+      }
+      return false;
     }
 
-    if (isViteProcess(process)) {
-      showToast('⚠️ Sharing Vite dev servers over public tunnel is currently under development.', 'warning');
-      return;
+    for (const p of portsToCheck) {
+      const isLive = await verifyPortIsLive(p);
+      if (!isLive) {
+        showToast(`⚠️ Port :${p} is offline or not running. Please start your local server on port ${p} before sharing.`, 'warning');
+        void discoverProcesses(true, true);
+        return false;
+      }
     }
 
     addSpawningPort(process.port);
@@ -2046,10 +2085,12 @@ export default function App() {
     updateActiveWorkspace((ws) => ({ ...ws, profiles: upsertProfile(ws.profiles, process, starterScan.length), selectedProfileId: makeProfileId(process), languageHint: detectLanguageLabel(process) }));
 
     const targetWorkspaceId = activeWorkspace.remoteWorkspaceId || activeWorkspace.id;
+    let createdTunnelId: string | null = null;
 
     try {
       localStorage.setItem('proxync_workspace', targetWorkspaceId);
       const tunnel = await api.tunnels.create(targetWorkspaceId, process.port, 'http', undefined);
+      createdTunnelId = tunnel.id;
       const basicAuthHeader = formatBasicAuthHeader(basicAuth);
       const { proxyPort, proxyFailed } = await startProxyOrPathRouter(process.port, basicAuthHeader, routes);
       let effectiveBasicAuth = basicAuth;
@@ -2085,9 +2126,15 @@ export default function App() {
       logApp('TUNNEL', 'INFO', `Proxync Native Tunnel online: ${nativeTunnelUrl} (Port :${process.port})`);
       showToast(`Tunnel is active! URL: ${nativeTunnelUrl}`, 'success');
       updateActiveWorkspace((ws) => ({ ...ws, profiles: ws.profiles.map((p) => p.id === makeProfileId(process) ? { ...p, lastSharedAt: new Date().toISOString(), lastTunnelUrl: nativeTunnelUrl } : p) }));
+      return true;
     } catch (error) {
+      if (createdTunnelId) {
+        await invoke('close_tunnel', { tunnelId: createdTunnelId, localPort: process.port }).catch(() => undefined);
+        await api.tunnels.close(targetWorkspaceId, createdTunnelId).catch(() => undefined);
+      }
       logApp('TUNNEL', 'ERROR', `Failed to open Proxync Native Tunnel on port :${process.port}`, error);
       showToast(error instanceof Error ? error.message : String(error), 'error');
+      return false;
     }
     finally { removeSpawningPort(process.port); }
   }
@@ -2098,10 +2145,19 @@ export default function App() {
       return;
     }
     showToast(`Launching stack of ${selected.length} services...`, 'info');
+    let succeeded = 0;
     for (const proc of selected) {
-      await shareProcessNative(proc);
+      if (await shareProcessNative(proc)) {
+        succeeded += 1;
+      }
     }
-    showToast(`Stack online! ${selected.length} service tunnels active.`, 'success');
+    if (succeeded === selected.length) {
+      showToast(`Stack online! ${succeeded} service tunnel${succeeded === 1 ? '' : 's'} active.`, 'success');
+    } else if (succeeded > 0) {
+      showToast(`Stack partially online: ${succeeded} of ${selected.length} service tunnels started.`, 'warning');
+    } else {
+      showToast(`Stack launch failed: 0 of ${selected.length} service tunnels started.`, 'error');
+    }
   }
 
   async function launchStackUnified(primary: ProcessCandidate, routes: string[]) {
@@ -2116,20 +2172,14 @@ export default function App() {
 
   async function shareProcess(process: ProcessCandidate, customDomain?: string, basicAuth?: BasicAuthConfig, routes?: string[]) {
     if (!activeWorkspace) return;
-    const existingActive = findExistingTunnelForPort(process.port);
-    if (existingActive) {
-      showToast(`Tunnel is already active for port ${process.port} (${existingActive.publicUrl}). Stop the existing tunnel first.`, 'warning');
-      setActiveTunnel(existingActive);
-      setSelectedProcessId(process.id);
-      return;
-    }
-    if (spawningPorts.includes(process.port) || sharingPort === process.port) {
-      showToast(`A tunnel is currently launching for port ${process.port}. Please wait...`, 'info');
-      return;
-    }
-
-    if (isViteProcess(process)) {
-      showToast('⚠️ Sharing Vite dev servers over public tunnel is currently under development.', 'warning');
+    const { blocked } = validateStackPorts(process, routes);
+    if (blocked) {
+      showToast(blocked, 'warning');
+      const existingActive = findExistingTunnelForPort(process.port);
+      if (existingActive) {
+        setActiveTunnel(existingActive);
+        setSelectedProcessId(process.id);
+      }
       return;
     }
 
@@ -2137,6 +2187,8 @@ export default function App() {
     setProcesses((curr) => [process, ...curr.filter((p) => p.id !== process.id)]);
     const targetWorkspaceId = activeWorkspace.remoteWorkspaceId || activeWorkspace.id;
     const token = getToken();
+    let createdTunnelId: string | null = null;
+    let proxyBound = false;
 
     try {
       localStorage.setItem('proxync_workspace', targetWorkspaceId);
@@ -2177,6 +2229,7 @@ export default function App() {
       }));
       const basicAuthHeader = formatBasicAuthHeader(basicAuth);
       const { proxyPort, proxyFailed } = await startProxyOrPathRouter(process.port, basicAuthHeader, routes);
+      proxyBound = !proxyFailed;
       let effectiveBasicAuth = basicAuth;
       if (proxyFailed && basicAuth?.enabled) {
         showToast('Basic auth disabled: proxy binding failed. Tunnel running unauthenticated.', 'warning');
@@ -2192,6 +2245,7 @@ export default function App() {
         workspaceId: targetWorkspaceId,
       });
       const createdTunnel = await api.tunnels.create(targetWorkspaceId, process.port, 'http', undefined, customDomain);
+      createdTunnelId = createdTunnel.id;
       const tunnel: Tunnel = {
         ...createdTunnel,
         ...(customDomain ? {
@@ -2226,6 +2280,12 @@ export default function App() {
         showToast(`Tunnel active on ${tunnel.publicUrl}. Traffic interception enabled!`, 'success');
       }
     } catch (error) {
+      if (createdTunnelId) {
+        await invoke('close_tunnel', { tunnelId: createdTunnelId, localPort: process.port }).catch(() => undefined);
+        await api.tunnels.close(targetWorkspaceId, createdTunnelId).catch(() => undefined);
+      } else if (proxyBound) {
+        await invoke('close_tunnel', { tunnelId: `pending-${process.port}`, localPort: process.port }).catch(() => undefined);
+      }
       logError('TUNNEL', `Unable to share process on Port :${process.port}`, error, 'Check if local server is listening and port is available', `Port :${process.port}`);
       showToast(error instanceof Error ? error.message : 'Unable to share process', 'error');
     }
@@ -3865,6 +3925,8 @@ export default function App() {
           process={sharingProcessCandidate}
           domains={domains.filter((d) => d.verified)}
           processes={processes}
+          tunnels={tunnels}
+          isViteProcess={isViteProcess}
           onClose={() => setSharingProcessCandidate(null)}
           onConfirm={(selectedOption, basicAuth, routes) => {
             if (selectedOption === 'proxync_native') {
@@ -3886,6 +3948,8 @@ export default function App() {
       {stackDialogOpen && (
         <LaunchStackDialog
           processes={processes}
+          tunnels={tunnels}
+          isViteProcess={isViteProcess}
           onClose={() => setStackDialogOpen(false)}
           onLaunchIndividual={(selected) => void launchStackIndividual(selected)}
           onLaunchUnified={(primary, routes) => void launchStackUnified(primary, routes)}

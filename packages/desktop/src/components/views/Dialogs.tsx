@@ -57,7 +57,7 @@ export function DiscoverDialog({
             const activeTunnel = tunnels.find(
               (t) =>
                 (t.status === 'ACTIVE' || t.status === 'STANDBY') &&
-                (t.localPort === process.port || t.routes?.some((r) => r.split(':').pop() === String(process.port)))
+                (t.localPort === process.port || t.routes?.some((r) => r.slice(r.lastIndexOf(':') + 1) === String(process.port)))
             );
             const isExposed = Boolean(activeTunnel);
 
@@ -167,7 +167,17 @@ function normalizeRoutePrefix(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '/';
   const withSlash = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
-  return withSlash.length > 1 ? withSlash.replace(/\/+$/, '') || '/' : withSlash;
+  // Collapse leading slashes to prevent protocol-relative open redirects (//host)
+  const safe = `/${withSlash.replace(/^\/+/, '')}`;
+  return safe.length > 1 ? safe.replace(/\/+$/, '') || '/' : safe;
+}
+
+function getRoutePrefixError(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return 'Prefix is required';
+  if (trimmed.startsWith('//')) return "Prefix cannot start with '//'";
+  if (/[\s?#]/.test(trimmed)) return "Prefix cannot contain whitespace, '?', or '#'";
+  return null;
 }
 
 function findDuplicatePrefixes(prefixes: string[]): string[] {
@@ -184,17 +194,27 @@ export function DomainSelectDialog({
   process,
   domains,
   processes = [],
+  tunnels = [],
+  isViteProcess,
   onClose,
   onConfirm,
 }: {
   process: ProcessCandidate;
   domains: any[];
   processes?: ProcessCandidate[];
+  tunnels?: Tunnel[];
+  isViteProcess?: (process: ProcessCandidate) => boolean;
   onClose: () => void;
   onConfirm: (customDomainOrOption: string, basicAuth?: BasicAuthConfig, routes?: string[]) => void;
 }) {
   useEscape(onClose);
   const otherProcesses = (processes || []).filter((p) => p.port !== process.port);
+  const findActiveTunnelForPort = (port: number) =>
+    tunnels.find(
+      (t) =>
+        (t.status === 'ACTIVE' || t.status === 'STANDBY') &&
+        (t.localPort === port || t.routes?.some((r) => r.slice(r.lastIndexOf(':') + 1) === String(port)))
+    );
   const [selectedDomain, setSelectedDomain] = useState<string>('proxync_native');
   const [authEnabled, setAuthEnabled] = useState<boolean>(false);
   const [routingEnabled, setRoutingEnabled] = useState<boolean>(false);
@@ -219,10 +239,38 @@ export function DomainSelectDialog({
       ])
     : [];
   const hasDuplicateDomainRoutes = domainDuplicatePrefixes.length > 0;
+  const routePortCounts = new Map<number, number>();
+  if (routingEnabled) {
+    routePortCounts.set(process.port, 1);
+    for (const r of extraRoutes) {
+      const pt = Number(r.port);
+      if (Number.isInteger(pt) && pt >= 1 && pt <= 65535) {
+        routePortCounts.set(pt, (routePortCounts.get(pt) || 0) + 1);
+      }
+    }
+  }
+  const domainRouteErrors = routingEnabled
+    ? extraRoutes.map((r) => {
+        const prefixErr = getRoutePrefixError(r.prefix);
+        if (prefixErr) return prefixErr;
+        const pt = Number(r.port);
+        if (!String(r.port).trim() || !Number.isInteger(pt) || pt < 1 || pt > 65535) {
+          return 'Enter a valid port (1-65535)';
+        }
+        if ((routePortCounts.get(pt) || 0) > 1) {
+          return `Port :${pt} is already assigned`;
+        }
+        return null;
+      })
+    : [];
+  const firstRouteError = domainRouteErrors.find((e) => e !== null) || null;
+  const hasInvalidDomainRoutes = hasDuplicateDomainRoutes || firstRouteError !== null;
 
   useEffect(() => {
     setAuthEnabled(false);
     setAuthPassword('');
+    setRoutingEnabled(false);
+    setExtraRoutes([]);
   }, [process.id, process.port]);
 
   // ponytail: ephemeral in-memory password generator and dialog-scoped credentials caching.
@@ -667,6 +715,10 @@ export function DomainSelectDialog({
                 </div>
                 {extraRoutes.map((rt, idx) => {
                   const isDup = rt.prefix.trim().length > 0 && domainDuplicatePrefixes.includes(normalizeRoutePrefix(rt.prefix));
+                  const ptNum = Number(rt.port);
+                  const isPortInvalid = Boolean(domainRouteErrors[idx]) && (
+                    !String(rt.port).trim() || !Number.isInteger(ptNum) || ptNum < 1 || ptNum > 65535 || (routePortCounts.get(ptNum) || 0) > 1
+                  );
                   return (
                   <div key={idx} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                     <input
@@ -678,7 +730,7 @@ export function DomainSelectDialog({
                         const val = e.target.value;
                         setExtraRoutes((curr) => curr.map((r, i) => i === idx ? { ...r, prefix: val } : r));
                       }}
-                      style={{ flex: 1, fontSize: '11px', padding: '5px 8px', borderRadius: '6px', background: 'var(--color-surface-container-lowest)', border: isDup ? '1px solid #ef4444' : '1px solid var(--color-outline-variant)', color: isDup ? '#f87171' : 'var(--color-on-surface)' }}
+                      style={{ flex: 1, fontSize: '11px', padding: '5px 8px', borderRadius: '6px', background: 'var(--color-surface-container-lowest)', border: isDup || Boolean(getRoutePrefixError(rt.prefix)) ? '1px solid #ef4444' : '1px solid var(--color-outline-variant)', color: isDup || Boolean(getRoutePrefixError(rt.prefix)) ? '#f87171' : 'var(--color-on-surface)' }}
                     />
                     <span style={{ fontSize: '11px', color: 'var(--color-on-surface-variant)' }}>→</span>
                     <input
@@ -690,7 +742,7 @@ export function DomainSelectDialog({
                         const val = e.target.value;
                         setExtraRoutes((curr) => curr.map((r, i) => i === idx ? { ...r, port: val } : r));
                       }}
-                      style={{ width: '80px', fontSize: '11px', padding: '5px 8px', borderRadius: '6px', background: 'var(--color-surface-container-lowest)', border: '1px solid var(--color-outline-variant)', color: 'var(--color-on-surface)' }}
+                      style={{ width: '80px', fontSize: '11px', padding: '5px 8px', borderRadius: '6px', background: 'var(--color-surface-container-lowest)', border: isPortInvalid ? '1px solid #ef4444' : '1px solid var(--color-outline-variant)', color: isPortInvalid ? '#f87171' : 'var(--color-on-surface)' }}
                     />
                     <button
                       type="button"
@@ -710,15 +762,23 @@ export function DomainSelectDialog({
                     </span>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
                       {otherProcesses.map((p) => {
-                        const defaultPrefix = p.name.toLowerCase().includes('api') ? '/api' : `/${p.name.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+                        const defaultPrefix = p.name.toLowerCase().includes('api') ? '/api' : `/${p.name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'service'}`;
                         const isAdded = extraRoutes.some((r) => Number(r.port) === p.port);
+                        const existingT = findActiveTunnelForPort(p.port);
+                        const isVite = Boolean(isViteProcess?.(p));
+                        const disabled = isAdded || Boolean(existingT) || isVite;
+                        const statusNote = existingT
+                          ? (existingT.localPort === p.port ? 'Already Live' : 'In Active Stack')
+                          : isVite
+                            ? 'Vite Unsupported'
+                            : null;
                         return (
                           <button
                             key={p.id}
                             type="button"
-                            disabled={isAdded}
+                            disabled={disabled}
                             onClick={() => {
-                              if (!isAdded) {
+                              if (!disabled) {
                                 setExtraRoutes((curr) => [...curr, { prefix: defaultPrefix, port: p.port }]);
                               }
                             }}
@@ -727,17 +787,18 @@ export function DomainSelectDialog({
                               fontFamily: 'monospace',
                               padding: '3px 8px',
                               borderRadius: '4px',
-                              background: isAdded ? 'var(--color-surface-container-lowest)' : 'var(--color-surface-container-highest)',
+                              background: disabled ? 'var(--color-surface-container-lowest)' : 'var(--color-surface-container-highest)',
                               border: '1px solid var(--color-outline-variant)',
-                              color: isAdded ? 'var(--color-on-surface-variant)' : 'var(--color-primary)',
-                              cursor: isAdded ? 'default' : 'pointer',
+                              color: disabled ? 'var(--color-on-surface-variant)' : 'var(--color-primary)',
+                              opacity: disabled && !isAdded ? 0.65 : 1,
+                              cursor: disabled ? 'default' : 'pointer',
                               display: 'flex',
                               alignItems: 'center',
                               gap: '4px',
                             }}
                           >
-                            <span>{isAdded ? '✓' : '+'}</span>
-                            <span>{p.name} (:{p.port}) as {defaultPrefix}</span>
+                            <span>{isAdded ? '✓' : statusNote ? '•' : '+'}</span>
+                            <span>{p.name} (:{p.port}) {statusNote ? `(${statusNote})` : `as ${defaultPrefix}`}</span>
                           </button>
                         );
                       })}
@@ -765,7 +826,7 @@ export function DomainSelectDialog({
                   <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>add</span>
                   <span>Add Route Prefix</span>
                 </button>
-                {hasDuplicateDomainRoutes && (
+                {(hasDuplicateDomainRoutes || firstRouteError) && (
                   <div style={{
                     display: 'flex',
                     alignItems: 'center',
@@ -779,7 +840,13 @@ export function DomainSelectDialog({
                     fontWeight: 500,
                   }}>
                     <span className="material-symbols-outlined text-[15px]">error</span>
-                    <span>Duplicate route prefix <strong>{domainDuplicatePrefixes.join(', ')}</strong>. Each route must be unique.</span>
+                    <span>
+                      {hasDuplicateDomainRoutes ? (
+                        <>Duplicate route prefix <strong>{domainDuplicatePrefixes.join(', ')}</strong>. Each route must be unique.</>
+                      ) : (
+                        firstRouteError
+                      )}
+                    </span>
                   </div>
                 )}
               </div>
@@ -794,10 +861,10 @@ export function DomainSelectDialog({
           <button className="btn-ghost" onClick={onClose}>Cancel</button>
           <button
             className="btn-primary"
-            disabled={(authEnabled && (!authUsername.trim() || !authPassword.trim())) || hasDuplicateDomainRoutes}
-            style={(authEnabled && (!authUsername.trim() || !authPassword.trim())) || hasDuplicateDomainRoutes ? { opacity: 0.5, cursor: 'not-allowed' } : undefined}
+            disabled={(authEnabled && (!authUsername.trim() || !authPassword.trim())) || hasInvalidDomainRoutes}
+            style={(authEnabled && (!authUsername.trim() || !authPassword.trim())) || hasInvalidDomainRoutes ? { opacity: 0.5, cursor: 'not-allowed' } : undefined}
             onClick={() => {
-              if ((authEnabled && (!authUsername.trim() || !authPassword.trim())) || hasDuplicateDomainRoutes) return;
+              if ((authEnabled && (!authUsername.trim() || !authPassword.trim())) || hasInvalidDomainRoutes) return;
               if (authEnabled) {
                 try {
                   localStorage.setItem(LAST_AUTH_USERNAME_KEY, authUsername.trim());
@@ -811,8 +878,11 @@ export function DomainSelectDialog({
                   : undefined;
               const validExtra = routingEnabled
                 ? extraRoutes
-                    .filter((r) => r.prefix.trim() && Number(r.port) > 0)
-                    .map((r) => `${normalizeRoutePrefix(r.prefix)}:${r.port}`)
+                    .filter((r) => {
+                      const pt = Number(r.port);
+                      return r.prefix.trim() && Number.isInteger(pt) && pt >= 1 && pt <= 65535;
+                    })
+                    .map((r) => `${normalizeRoutePrefix(r.prefix)}:${Number(r.port)}`)
                 : [];
               const routes = validExtra.length > 0 ? [`/:${process.port}`, ...validExtra] : undefined;
               onConfirm(selectedDomain, basicAuth, routes);
@@ -976,21 +1046,35 @@ export function ConfirmPurgeDialog({
 /* ────────────────── Launch Stack Dialog ────────────────── */
 export function LaunchStackDialog({
   processes,
+  tunnels = [],
+  isViteProcess,
   onClose,
   onLaunchIndividual,
   onLaunchUnified,
 }: {
   processes: ProcessCandidate[];
+  tunnels?: Tunnel[];
+  isViteProcess?: (process: ProcessCandidate) => boolean;
   onClose: () => void;
   onLaunchIndividual: (selected: ProcessCandidate[]) => void;
   onLaunchUnified: (primary: ProcessCandidate, routes: string[]) => void;
 }) {
   useEscape(onClose);
+  const findActiveTunnel = (port: number) =>
+    tunnels.find(
+      (t) =>
+        (t.status === 'ACTIVE' || t.status === 'STANDBY') &&
+        (t.localPort === port || t.routes?.some((r) => r.slice(r.lastIndexOf(':') + 1) === String(port)))
+    );
+  const isProcDisabled = (p: ProcessCandidate) =>
+    Boolean(findActiveTunnel(p.port)) || Boolean(isViteProcess?.(p));
+  const eligibleProcesses = processes.filter((p) => !isProcDisabled(p));
+
   const [mode, setMode] = useState<'unified' | 'individual'>('unified');
-  const [selectedIds, setSelectedIds] = useState<string[]>(() => processes.map((p) => p.id));
+  const [selectedIds, setSelectedIds] = useState<string[]>(() => eligibleProcesses.map((p) => p.id));
   const [primaryPort, setPrimaryPort] = useState<number>(() => {
-    const web = processes.find((p) => [3000, 5173, 8080, 8000].includes(p.port));
-    return web ? web.port : (processes[0]?.port ?? 3000);
+    const web = eligibleProcesses.find((p) => [3000, 5173, 8080, 8000].includes(p.port));
+    return web ? web.port : (eligibleProcesses[0]?.port ?? processes[0]?.port ?? 3000);
   });
   const [customPrefixes, setCustomPrefixes] = useState<Record<number, string>>(() => {
     const init: Record<number, string> = {};
@@ -1026,6 +1110,13 @@ export function LaunchStackDialog({
   }
   const duplicatePrefixes = mode === 'unified' ? findDuplicatePrefixes(Array.from(prefixMap.values())) : [];
   const hasDuplicatePrefixes = duplicatePrefixes.length > 0;
+  const stackPrefixError = mode === 'unified'
+    ? selectedProcesses
+        .filter((p) => !effectivePrimary || p.port !== effectivePrimary.port)
+        .map((p) => getRoutePrefixError(customPrefixes[p.port] ?? `/${p.name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'service'}`))
+        .find((e) => e !== null) || null
+    : null;
+  const hasInvalidStackPrefixes = hasDuplicatePrefixes || stackPrefixError !== null;
 
   return (
     <div className="dialog-backdrop glass" onClick={onClose}>
@@ -1085,7 +1176,10 @@ export function LaunchStackDialog({
             <label className="field-label">Select Services to Include</label>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
               {processes.map((proc) => {
-                const isSelected = selectedIds.includes(proc.id);
+                const existingTunnel = findActiveTunnel(proc.port);
+                const isVite = Boolean(isViteProcess?.(proc));
+                const isDisabled = Boolean(existingTunnel) || isVite;
+                const isSelected = !isDisabled && selectedIds.includes(proc.id);
                 const isPrimary = Boolean(effectivePrimary && proc.port === effectivePrimary.port);
                 return (
                   <div
@@ -1098,18 +1192,30 @@ export function LaunchStackDialog({
                       borderRadius: '8px',
                       background: 'var(--color-surface-container-high)',
                       border: '1px solid var(--color-outline-variant)',
+                      opacity: isDisabled ? 0.65 : 1,
                     }}
                   >
-                    <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer', flex: 1, minWidth: 0 }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: isDisabled ? 'not-allowed' : 'pointer', flex: 1, minWidth: 0 }}>
                       <input
                         type="checkbox"
                         checked={isSelected}
-                        onChange={() => toggleSelect(proc.id)}
-                        style={{ cursor: 'pointer' }}
+                        disabled={isDisabled}
+                        onChange={() => { if (!isDisabled) toggleSelect(proc.id); }}
+                        style={{ cursor: isDisabled ? 'not-allowed' : 'pointer' }}
                       />
                       <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
-                        <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-on-surface)' }}>
-                          {proc.name} <span style={{ color: 'var(--color-primary)', fontFamily: 'monospace' }}>:{proc.port}</span>
+                        <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-on-surface)', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                          <span>{proc.name} <span style={{ color: 'var(--color-primary)', fontFamily: 'monospace' }}>:{proc.port}</span></span>
+                          {existingTunnel && (
+                            <span style={{ fontSize: '9px', fontFamily: 'monospace', padding: '1px 5px', borderRadius: '4px', background: 'rgba(16, 185, 129, 0.15)', color: '#34d399', border: '1px solid rgba(16, 185, 129, 0.3)' }}>
+                              {existingTunnel.localPort === proc.port ? 'Already Live' : 'In Active Stack'}
+                            </span>
+                          )}
+                          {!existingTunnel && isVite && (
+                            <span style={{ fontSize: '9px', fontFamily: 'monospace', padding: '1px 5px', borderRadius: '4px', background: 'rgba(245, 158, 11, 0.15)', color: '#fbbf24', border: '1px solid rgba(245, 158, 11, 0.3)' }}>
+                              Vite Unsupported
+                            </span>
+                          )}
                         </span>
                         <span style={{ fontSize: '10px', color: 'var(--color-on-surface-variant)' }}>
                           {proc.framework || 'Local service'}
@@ -1127,7 +1233,7 @@ export function LaunchStackDialog({
                             <span style={{ fontSize: '10px', color: 'var(--color-on-surface-variant)' }}>Path:</span>
                             <input
                               type="text"
-                              value={customPrefixes[proc.port] ?? `/${proc.name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'api'}`}
+                              value={customPrefixes[proc.port] ?? `/${proc.name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'service'}`}
                               onChange={(e) => {
                                 const val = e.target.value;
                                 setCustomPrefixes((c) => ({ ...c, [proc.port]: val }));
@@ -1139,8 +1245,8 @@ export function LaunchStackDialog({
                                 padding: '3px 6px',
                                 borderRadius: '4px',
                                 background: 'var(--color-surface-container-lowest)',
-                                border: duplicatePrefixes.includes(prefixMap.get(proc.port) ?? '') ? '1px solid #ef4444' : '1px solid var(--color-outline-variant)',
-                                color: duplicatePrefixes.includes(prefixMap.get(proc.port) ?? '') ? '#f87171' : 'var(--color-on-surface)',
+                                border: duplicatePrefixes.includes(prefixMap.get(proc.port) ?? '') || Boolean(getRoutePrefixError(customPrefixes[proc.port] ?? `/${proc.name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'service'}`)) ? '1px solid #ef4444' : '1px solid var(--color-outline-variant)',
+                                color: duplicatePrefixes.includes(prefixMap.get(proc.port) ?? '') || Boolean(getRoutePrefixError(customPrefixes[proc.port] ?? `/${proc.name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'service'}`)) ? '#f87171' : 'var(--color-on-surface)',
                               }}
                             />
                             <button
@@ -1177,7 +1283,7 @@ export function LaunchStackDialog({
               })}
             </div>
           </div>
-          {mode === 'unified' && hasDuplicatePrefixes && (
+          {mode === 'unified' && hasInvalidStackPrefixes && (
             <div style={{
               display: 'flex',
               alignItems: 'center',
@@ -1192,7 +1298,11 @@ export function LaunchStackDialog({
             }}>
               <span className="material-symbols-outlined text-[16px]">error</span>
               <span>
-                Duplicate route prefix <strong>{duplicatePrefixes.join(', ')}</strong> specified for multiple services. Each service must have a unique path prefix.
+                {hasDuplicatePrefixes ? (
+                  <>Duplicate route prefix <strong>{duplicatePrefixes.join(', ')}</strong> specified for multiple services. Each service must have a unique path prefix.</>
+                ) : (
+                  stackPrefixError
+                )}
               </span>
             </div>
           )}
@@ -1201,8 +1311,8 @@ export function LaunchStackDialog({
           <button className="btn-ghost" onClick={onClose}>Cancel</button>
           <button
             className="btn-primary"
-            disabled={selectedProcesses.length === 0 || (mode === 'unified' && hasDuplicatePrefixes)}
-            title={hasDuplicatePrefixes ? 'Resolve duplicate path prefixes before launching' : undefined}
+            disabled={selectedProcesses.length === 0 || (mode === 'unified' && hasInvalidStackPrefixes)}
+            title={hasInvalidStackPrefixes ? 'Resolve invalid or duplicate path prefixes before launching' : undefined}
             onClick={() => {
               if (mode === 'individual') {
                 onLaunchIndividual(selectedProcesses);

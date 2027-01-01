@@ -291,6 +291,22 @@ export function WelcomeView({
                                 <p className="font-code-sm text-code-sm text-on-surface-variant truncate">
                                   {providerLabel} • Port {tunnel.localPort}
                                 </p>
+                                {tunnel.routes && tunnel.routes.length > 0 && (
+                                  <div className="flex flex-wrap items-center gap-1 mt-1">
+                                    {tunnel.routes.map((rt) => {
+                                      const sep = rt.lastIndexOf(':');
+                                      const pfx = sep >= 0 ? rt.slice(0, sep) : rt;
+                                      const pt = sep >= 0 ? rt.slice(sep + 1) : '';
+                                      return (
+                                        <span key={rt} className="px-1.5 py-0.5 rounded text-[9.5px] font-mono bg-surface-container-high border border-outline-variant/50 text-on-surface">
+                                          <span className="text-primary font-semibold">{pfx}</span>
+                                          <span className="text-on-surface-variant mx-0.5">→</span>
+                                          <span className="text-amber-400 font-bold">:{pt}</span>
+                                        </span>
+                                      );
+                                    })}
+                                  </div>
+                                )}
                               </div>
                             </>
                           );

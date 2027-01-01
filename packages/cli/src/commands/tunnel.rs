@@ -285,18 +285,32 @@ pub async fn handle_tunnel(args: TunnelArgs) -> Result<(), Box<dyn std::error::E
     // Event listener task for live request logging and tunnel liveness monitoring
     let event_tunnel_id = tunnel_id_clean.clone();
     let event_target_port = effective_port;
+    let monitored_ports: std::collections::HashSet<u16> = if is_multi_route {
+        parsed_routes.iter().map(|r| r.port).collect()
+    } else {
+        std::iter::once(effective_port).collect()
+    };
     let event_exit_tx = hotkey_exit_tx.clone();
     let event_task = tokio::spawn(async move {
         let mut standby_reaper_cancel: Option<tokio::sync::oneshot::Sender<()>> = None;
+        let mut offline_ports: std::collections::HashSet<u16> = std::collections::HashSet::new();
+        // ponytail: maps request_id -> routed target port so [RES] matches [REQ]; capped at 1024 entries.
+        let mut req_ports: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
         while let Ok(event) = event_rx.recv().await {
             match event {
-                ProxyncEvent::RequestLog { id, method, path, headers, body_preview, .. } => {
+                ProxyncEvent::RequestLog { id, method, path, port, headers, body_preview, .. } => {
+                    let req_port = if port > 0 { port } else { event_target_port };
+                    if req_ports.len() >= 1024 {
+                        req_ports.clear();
+                    }
+                    req_ports.insert(id.clone(), req_port);
+
                     let mut st = stats_arc_event.lock().await;
                     st.total_requests += 1;
                     drop(st);
 
                     if show_terminal_event.load(Ordering::Relaxed) {
-                        println!("\x1b[1;33m--> {:<6}\x1b[0m {} \x1b[90m(id: {})\x1b[0m", method, path, id);
+                        println!("\x1b[1;33m--> {:<6}\x1b[0m {} \x1b[90m(id: {}, :{} )\x1b[0m", method, path, id, req_port);
                     }
                     if logging_enabled {
                         let headers_json = serde_json::to_string(&headers).unwrap_or_else(|_| "{}".to_string()).replace('\n', " ");
@@ -307,14 +321,15 @@ pub async fn handle_tunnel(args: TunnelArgs) -> Result<(), Box<dyn std::error::E
                             method,
                             path,
                             id,
-                            event_target_port,
+                            req_port,
                             headers_json,
                             body_compact
                         );
                         let _ = proxync_core::storage::append_log_entry("cli".into(), line).await;
                     }
                 }
-                ProxyncEvent::ResponseLog { status, duration_ms, .. } => {
+                ProxyncEvent::ResponseLog { request_id, status, duration_ms, .. } => {
+                    let res_port = req_ports.remove(&request_id).unwrap_or(event_target_port);
                     let mut st = stats_arc_event.lock().await;
                     if status >= 200 && status < 300 {
                         st.success_2xx += 1;
@@ -346,14 +361,15 @@ pub async fn handle_tunnel(args: TunnelArgs) -> Result<(), Box<dyn std::error::E
                             proxync_core::storage::get_current_iso_timestamp(),
                             status,
                             duration_ms,
-                            event_target_port
+                            res_port
                         );
                         let _ = proxync_core::storage::append_log_entry("cli".into(), line).await;
                     }
                 }
                 ProxyncEvent::TunnelStatusChanged { port, status, .. } => {
-                    if port == event_target_port {
+                    if monitored_ports.contains(&port) {
                         if status == "STANDBY" {
+                            offline_ports.insert(port);
                             if show_terminal_event.load(Ordering::Relaxed) {
                                 println!("\n\x1b[1;33m[STANDBY]\x1b[0m Local server on port {} is offline. Waiting in standby mode...", port);
                             }
@@ -366,37 +382,40 @@ pub async fn handle_tunnel(args: TunnelArgs) -> Result<(), Box<dyn std::error::E
                                 let _ = proxync_core::storage::append_log_entry("cli".into(), line).await;
                             }
 
-                            // Start standby idle reaper
-                            if let Some(cancel) = standby_reaper_cancel.take() {
-                                let _ = cancel.send(());
-                            }
-                            let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
-                            standby_reaper_cancel = Some(cancel_tx);
-                            let exit_tx_reaper = event_exit_tx.clone();
-                            let reaper_port = port;
-                            let idle_timeout = get_standby_idle_timeout();
-
-                            tokio::spawn(async move {
-                                tokio::select! {
-                                    _ = tokio::time::sleep(idle_timeout) => {
-                                        let duration_human = format_duration_human(idle_timeout.as_secs());
-                                        println!("\n\x1b[1;33m[!] Inactive tunnel auto-closed (local server on port {} remained offline for {}).\x1b[0m", reaper_port, duration_human);
-                                        let msg = format!(
-                                            "[{}] [WARN] [TUNNEL] Tunnel on port {} automatically closed after {} of continuous standby inactivity",
-                                            proxync_core::storage::get_current_iso_timestamp(),
-                                            reaper_port,
-                                            duration_human
-                                        );
-                                        let _ = proxync_core::storage::append_log_entry("cli".into(), msg).await;
-                                        let _ = exit_tx_reaper.send(()).await;
-                                    }
-                                    _ = &mut cancel_rx => {
-                                        // Cancelled: local service returned to active
-                                    }
+                            // Only start standby idle reaper once ALL monitored ports are offline
+                            if offline_ports.len() >= monitored_ports.len() {
+                                if let Some(cancel) = standby_reaper_cancel.take() {
+                                    let _ = cancel.send(());
                                 }
-                            });
+                                let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+                                standby_reaper_cancel = Some(cancel_tx);
+                                let exit_tx_reaper = event_exit_tx.clone();
+                                let reaper_port = event_target_port;
+                                let idle_timeout = get_standby_idle_timeout();
+
+                                tokio::spawn(async move {
+                                    tokio::select! {
+                                        _ = tokio::time::sleep(idle_timeout) => {
+                                            let duration_human = format_duration_human(idle_timeout.as_secs());
+                                            println!("\n\x1b[1;33m[!] Inactive tunnel auto-closed (local server on port {} remained offline for {}).\x1b[0m", reaper_port, duration_human);
+                                            let msg = format!(
+                                                "[{}] [WARN] [TUNNEL] Tunnel on port {} automatically closed after {} of continuous standby inactivity",
+                                                proxync_core::storage::get_current_iso_timestamp(),
+                                                reaper_port,
+                                                duration_human
+                                            );
+                                            let _ = proxync_core::storage::append_log_entry("cli".into(), msg).await;
+                                            let _ = exit_tx_reaper.send(()).await;
+                                        }
+                                        _ = &mut cancel_rx => {
+                                            // Cancelled: local service returned to active
+                                        }
+                                    }
+                                });
+                            }
                         } else if status == "ACTIVE" {
-                            // Cancel active standby idle reaper
+                            offline_ports.remove(&port);
+                            // Cancel active standby idle reaper as soon as any service returns online
                             if let Some(cancel) = standby_reaper_cancel.take() {
                                 let _ = cancel.send(());
                             }
@@ -560,16 +579,12 @@ pub async fn handle_tunnel(args: TunnelArgs) -> Result<(), Box<dyn std::error::E
 }
 
 pub async fn spawn_detached_tunnel(args: &TunnelArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let effective_port = if args.port != 0 {
-        args.port
-    } else if let Some(ref rts) = args.routes {
-        rts.first()
-            .and_then(|s| proxync_core::proxy::parse_route(s).ok())
-            .map(|r| r.port)
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    let effective_port = args.routes
+        .as_deref()
+        .and_then(|rts| rts.first())
+        .and_then(|s| proxync_core::proxy::parse_route(s).ok())
+        .map(|r| r.port)
+        .unwrap_or(args.port);
 
     let current_exe = std::env::current_exe()?;
     let mut cmd = Command::new(&current_exe);

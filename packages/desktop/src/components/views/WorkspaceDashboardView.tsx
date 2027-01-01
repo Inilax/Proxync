@@ -246,16 +246,16 @@ export function WorkspaceDashboardView({
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-4 sm:gap-5">
                 {processes.map((proc) => {
                   const primaryT = tunnels.find((t) => t.localPort === proc.port && (t.status === 'ACTIVE' || t.status === 'STANDBY'));
-                  const parentStackT = !primaryT ? tunnels.find((t) => (t.status === 'ACTIVE' || t.status === 'STANDBY') && t.routes?.some((r) => r.split(':').pop() === String(proc.port))) : undefined;
+                  const parentStackT = !primaryT ? tunnels.find((t) => (t.status === 'ACTIVE' || t.status === 'STANDBY') && t.routes?.some((r) => r.slice(r.lastIndexOf(':') + 1) === String(proc.port))) : undefined;
                   const activeT = primaryT || parentStackT;
                   const isLive = Boolean(activeT);
                   const isSecondaryRouted = Boolean(parentStackT);
-                  const matchingRoute = parentStackT?.routes?.find((r) => r.split(':').pop() === String(proc.port));
-                  const routedPrefix = matchingRoute ? (matchingRoute.split(':')[0] || '') : '';
-                  const specificRoutedUrl = parentStackT && activeT?.publicUrl
+                  const matchingRoute = activeT?.routes?.find((r) => r.slice(r.lastIndexOf(':') + 1) === String(proc.port));
+                  const routedPrefix = matchingRoute ? matchingRoute.slice(0, matchingRoute.lastIndexOf(':')) : '';
+                  const specificRoutedUrl = activeT?.publicUrl && routedPrefix && routedPrefix !== '/'
                     ? `${activeT.publicUrl.replace(/\/+$/, '')}${routedPrefix.startsWith('/') ? routedPrefix : `/${routedPrefix}`}`
                     : activeT?.publicUrl;
-                  const isStandby = activeT?.status === 'STANDBY';
+                  const isStandby = Boolean(activeT && (activeT.status === 'STANDBY' || activeT.offlinePorts?.includes(proc.port)));
                   const isSpawning = spawningPorts.includes(proc.port) || sharingPort === proc.port;
                   const displayDir = proc.directory && proc.directory !== 'unknown' ? proc.directory : `localhost:${proc.port}`;
 
@@ -331,14 +331,14 @@ export function WorkspaceDashboardView({
 
                         {/* Local Endpoint / Public Endpoint Box */}
                         {isLive && activeT ? (
-                          <div className={`bg-surface-container-lowest/80 p-3 rounded-lg border ${isSecondaryRouted ? 'border-cyan-500/30' : isStandby ? 'border-amber-500/30' : 'border-emerald-500/30'} space-y-1`}>
+                          <div className={`bg-surface-container-lowest/80 p-3 rounded-lg border ${isStandby ? 'border-amber-500/30' : isSecondaryRouted ? 'border-cyan-500/30' : 'border-emerald-500/30'} space-y-1`}>
                             <div className="flex items-center justify-between">
-                              <span className={`text-[10px] font-mono uppercase tracking-wider ${isSecondaryRouted ? 'text-cyan-400' : isStandby ? 'text-amber-400' : 'text-emerald-400'} font-bold`}>
-                                {isSecondaryRouted ? 'ROUTED STACK ENDPOINT' : isStandby ? 'STANDBY ENDPOINT' : 'PUBLIC ENDPOINT'}
+                              <span className={`text-[10px] font-mono uppercase tracking-wider ${isStandby ? 'text-amber-400' : isSecondaryRouted ? 'text-cyan-400' : 'text-emerald-400'} font-bold`}>
+                                {isStandby ? (isSecondaryRouted ? 'STANDBY STACK ENDPOINT' : 'STANDBY ENDPOINT') : isSecondaryRouted ? 'ROUTED STACK ENDPOINT' : 'PUBLIC ENDPOINT'}
                               </span>
                               <div className="flex items-center gap-1.5 shrink-0">
                                 {isSecondaryRouted ? (
-                                  <span className="px-1.5 py-0.5 bg-cyan-500/15 text-cyan-400 text-[10px] font-mono rounded font-semibold">
+                                  <span className={`px-1.5 py-0.5 ${isStandby ? 'bg-amber-500/15 text-amber-400' : 'bg-cyan-500/15 text-cyan-400'} text-[10px] font-mono rounded font-semibold`}>
                                     {routedPrefix}
                                   </span>
                                 ) : (
@@ -406,13 +406,15 @@ export function WorkspaceDashboardView({
                             {isSecondaryRouted && parentStackT ? (
                               <div className="pt-1.5 border-t border-outline-variant/30 flex items-center justify-between text-[10px] font-mono text-on-surface-variant/80">
                                 <span>Unified via primary tunnel (:{parentStackT.localPort})</span>
-                                <span className="text-cyan-400 font-semibold">{routedPrefix} → :{proc.port}</span>
+                                <span className={`${isStandby ? 'text-amber-400' : 'text-cyan-400'} font-semibold`}>{routedPrefix} → :{proc.port}</span>
                               </div>
                             ) : activeT.routes && activeT.routes.length > 0 && (
                               <div className="pt-2 border-t border-outline-variant/30 flex flex-wrap items-center gap-1">
                                 <span className="text-[9px] font-mono uppercase text-primary font-bold">Routes:</span>
                                 {activeT.routes.map((rt) => {
-                                  const [pfx, pt] = rt.split(':');
+                                  const sep = rt.lastIndexOf(':');
+                                  const pfx = sep >= 0 ? rt.slice(0, sep) : rt;
+                                  const pt = sep >= 0 ? rt.slice(sep + 1) : '';
                                   return (
                                     <span key={rt} className="px-1.5 py-0.5 rounded text-[9.5px] font-mono bg-surface-container-high border border-outline-variant/50 text-on-surface">
                                       <span className="text-primary font-semibold">{pfx}</span>
@@ -632,7 +634,9 @@ export function WorkspaceDashboardView({
                                   <div className="flex flex-wrap items-center gap-1.5 mt-1">
                                     <span className="text-[10px] font-mono uppercase text-primary font-bold">Routes:</span>
                                     {tunnel.routes.map((rt) => {
-                                      const [pfx, pt] = rt.split(':');
+                                      const sep = rt.lastIndexOf(':');
+                                      const pfx = sep >= 0 ? rt.slice(0, sep) : rt;
+                                      const pt = sep >= 0 ? rt.slice(sep + 1) : '';
                                       return (
                                         <span key={rt} className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-surface-container-high border border-outline-variant/60 text-on-surface">
                                           <span className="text-primary font-semibold">{pfx}</span>

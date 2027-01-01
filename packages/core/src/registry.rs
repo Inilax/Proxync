@@ -150,17 +150,15 @@ impl TunnelEntry {
         false
     }
 
-    /// Returns the public URL for `port`, appending the routed subpath if `port` is a secondary service.
+    /// Returns the public URL for `port`, appending the routed subpath if that port uses a non-root prefix.
     pub fn public_url_for_port(&self, port: u16) -> String {
-        if self.port != port {
-            if let Some(ref routes) = self.routes {
-                for r in routes {
-                    if let Some((pfx, pt_str)) = r.rsplit_once(':') {
-                        if pt_str.parse::<u16>().ok() == Some(port) && pfx != "/" {
-                            let base = self.public_url.trim_end_matches('/');
-                            let clean_pfx = if pfx.starts_with('/') { pfx.to_string() } else { format!("/{}", pfx) };
-                            return format!("{}{}", base, clean_pfx);
-                        }
+        if let Some(ref routes) = self.routes {
+            for r in routes {
+                if let Some((pfx, pt_str)) = r.rsplit_once(':') {
+                    if pt_str.parse::<u16>().ok() == Some(port) && pfx != "/" {
+                        let base = self.public_url.trim_end_matches('/');
+                        let clean_pfx = if pfx.starts_with('/') { pfx.to_string() } else { format!("/{}", pfx) };
+                        return format!("{}{}", base, clean_pfx);
                     }
                 }
             }
@@ -204,5 +202,13 @@ mod tests {
         assert!(!deserialized.matches_port(8080));
         assert_eq!(deserialized.public_url_for_port(4000), "https://px-test.proxync.dev");
         assert_eq!(deserialized.public_url_for_port(5002), "https://px-test.proxync.dev/node");
+
+        // Primary port mapped to a non-root prefix must still resolve its subpath URL
+        let non_root_primary = TunnelEntry {
+            routes: Some(vec!["/app:4000".into(), "/api:5002".into()]),
+            ..entry
+        };
+        assert_eq!(non_root_primary.public_url_for_port(4000), "https://px-test.proxync.dev/app");
+        assert_eq!(non_root_primary.public_url_for_port(5002), "https://px-test.proxync.dev/api");
     }
 }

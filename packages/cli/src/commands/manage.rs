@@ -36,7 +36,7 @@ pub async fn handle_ps() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ref rts) = t.routes {
                 if !rts.is_empty() {
                     let formatted_routes: Vec<String> = rts.iter().map(|r| {
-                        if let Some((pfx, pt)) = r.split_once(':') {
+                        if let Some((pfx, pt)) = r.rsplit_once(':') {
                             format!("\x1b[36m{}\x1b[0m \x1b[90m→\x1b[0m \x1b[33m:{}\x1b[0m", pfx, pt)
                         } else {
                             r.clone()
@@ -260,11 +260,11 @@ pub fn handle_open(args: OpenArgs) -> Result<(), Box<dyn std::error::Error>> {
             tunnels.iter().find(|t| t.id == *target).map(|t| t.public_url.clone())
         }
     } else if tunnels.len() == 1 {
-        Some(tunnels[0].public_url.clone())
+        Some(tunnels[0].public_url_for_port(tunnels[0].port))
     } else {
         println!("Multiple active tunnels. Please specify which port to open:");
         for t in &tunnels {
-            println!("  proxync open {:<6} -> {}", t.port, t.public_url);
+            println!("  proxync open {:<6} -> {}", t.port, t.public_url_for_port(t.port));
         }
         return Ok(());
     };
