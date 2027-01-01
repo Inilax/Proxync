@@ -45,6 +45,8 @@ export interface Tunnel {
   createdAt?: string;
   provider?: string;
   basicAuth?: BasicAuthConfig;
+  routes?: string[];
+  offlinePorts?: number[];
 }
 
 export interface RequestLog {

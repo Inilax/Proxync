@@ -18,11 +18,19 @@ lazy_static! {
 pub async fn stop_proxy(local_port: Option<u16>) -> bool {
     let mut proxies = PROXY_HANDLES.lock().await;
     if let Some(port) = local_port {
-        if let Some((_proxy_port, handles)) = proxies.remove(&port) {
-            for handle in handles {
-                handle.abort();
+        let key = if proxies.contains_key(&port) {
+            Some(port)
+        } else {
+            // Fall back to matching the ephemeral listen port (used by tunnel auto-expire/drop watchers)
+            proxies.iter().find(|(_, (listen_port, _))| *listen_port == port).map(|(&k, _)| k)
+        };
+        if let Some(k) = key {
+            if let Some((_proxy_port, handles)) = proxies.remove(&k) {
+                for handle in handles {
+                    handle.abort();
+                }
+                return true;
             }
-            return true;
         }
     } else {
         if !proxies.is_empty() {
@@ -664,495 +672,23 @@ pub async fn start_proxy_with_auth(
 
     let proxy_tx = tx.clone();
     let listener_handle = tokio::spawn(async move {
-        while let Ok((mut client_stream, peer_addr)) = listener.accept().await {
+        while let Ok((client_stream, peer_addr)) = listener.accept().await {
             let _ = client_stream.set_nodelay(true);
             let tx_clone = proxy_tx.clone();
             let auth_clone = auth_expected.clone();
             let rate_limiter_clone = rate_limiter.clone();
             let peer_ip = peer_addr.ip().to_string();
             tokio::spawn(async move {
-                // ponytail: dynamic header reading until \r\n\r\n delimiter; 2 MB safety cap prevents memory DoS; 15s timeout prevents Slowloris socket exhaustion
-                const MAX_HEADER_BYTES: usize = 2 * 1024 * 1024; // 2 MB
-                const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-                let mut req_buf = Vec::with_capacity(8192);
-                let mut chunk = [0u8; 8192];
-                let mut header_end: Option<usize> = None;
-
-                let read_future = async {
-                    loop {
-                        let n = match client_stream.read(&mut chunk).await {
-                            Ok(bytes) if bytes > 0 => bytes,
-                            _ => break,
-                        };
-                        req_buf.extend_from_slice(&chunk[..n]);
-
-                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = Some(pos + 4);
-                            break;
-                        }
-
-                        if req_buf.len() > MAX_HEADER_BYTES {
-                            let resp = "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n";
-                            let _ = client_stream.write_all(resp.as_bytes()).await;
-                            let _ = client_stream.shutdown().await;
-                            return;
-                        }
-                    }
-                };
-
-                if tokio::time::timeout(HEADER_READ_TIMEOUT, read_future).await.is_err() {
-                    let resp = "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n";
-                    let _ = client_stream.write_all(resp.as_bytes()).await;
-                    let _ = client_stream.shutdown().await;
-                    return; // Slowloris defense: header read timed out after 15s; drop stream immediately
-                }
-
-                let header_end_pos = match header_end {
-                    Some(pos) => pos,
-                    None => return, // Delimiter \r\n\r\n never arrived before EOF
-                };
-
-                let header_str = String::from_utf8_lossy(&req_buf[..header_end_pos]);
-
-                // Basic Auth verification if configured (checked before probing backend service to prevent port/health leakage)
-                if let Some(ref expected) = auth_clone {
-                    let client_ip = extract_client_ip(&header_str, &peer_ip);
-                    let now = std::time::Instant::now();
-
-                    let has_auth = has_authorization_header(&header_str);
-                    let is_valid = verify_basic_auth(&header_str, &expected.0, &expected.1);
-
-                    if is_valid {
-                        // Legitimate owner with valid credentials is authenticated immediately,
-                        // bypassing lockout and clearing any prior failure entries for this IP.
-                        let mut lim = rate_limiter_clone.lock().await;
-                        lim.record_success(&client_ip);
-                    } else {
-                        // Check lockout status (per-IP and aggregate global) only when credentials are invalid or missing
-                        let locked_status = {
-                            let lim = rate_limiter_clone.lock().await;
-                            lim.is_locked(&client_ip, now)
-                        };
-                        if let Some((remaining_secs, tier)) = locked_status {
-                            serve_429_lockout(&mut client_stream, remaining_secs, tier, local_port).await;
-                            return;
-                        }
-
-                        if has_auth {
-                            // Invalid credentials submitted -> increment failure count & tarpit delay
-                            let locked_info = {
-                                let mut lim = rate_limiter_clone.lock().await;
-                                lim.record_failure(&client_ip, now)
-                            };
-
-                            // Tarpit delay to slow down automated brute-force attempts
-                            tokio::time::sleep(std::time::Duration::from_millis(AUTH_FAILED_DELAY_MS)).await;
-
-                            if let Some((lockout_secs, tier)) = locked_info {
-                                serve_429_lockout(&mut client_stream, lockout_secs, tier, local_port).await;
-                            } else {
-                                serve_401_unauthorized(&mut client_stream, local_port).await;
-                            }
-                        } else {
-                            // Initial visit without credentials -> challenge with standard 401 (no failure count, no delay)
-                            serve_401_unauthorized(&mut client_stream, local_port).await;
-                        }
-                        return;
-                    }
-                }
-
-                // Connect to target service on 127.0.0.1 with fallback to [::1] (for IPv6-only servers like Vite).
-                // Single 500ms overall timeout prevents holding client suspended if local server deadlocks.
-                const LOCAL_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
-                let target_stream_res = match tokio::time::timeout(LOCAL_CONNECT_TIMEOUT, async {
-                    match TcpStream::connect(format!("127.0.0.1:{}", local_port)).await {
-                        Ok(s) => Ok(s),
-                        Err(_) => TcpStream::connect(format!("[::1]:{}", local_port)).await,
-                    }
-                }).await {
-                    Ok(res) => res,
-                    Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Target service connection timed out")),
-                };
-                let target_stream = match target_stream_res {
-                    Ok(stream) => {
-                        let _ = stream.set_nodelay(true);
-                        stream
-                    }
-                    Err(_) => {
-                        // Target server is offline / restarting: serve branded 502 Bad Gateway standby page
-                        let html_body = format!(
-                            r#"<!DOCTYPE html>
-<html>
-<head><meta charset="utf-8"><title>502 - Target Server Offline | Proxync</title></head>
-<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0b0f19; color: #f8fafc; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; padding: 20px; box-sizing: border-box;">
-  <div style="text-align: center; max-width: 480px; width: 100%; padding: 36px 28px; background: #151d2f; border-radius: 16px; border: 1px solid #1e293b; box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.5);">
-    <div style="font-size: 36px; margin-bottom: 12px;">🟡</div>
-    <h2 style="color: #f59e0b; margin: 0 0 10px 0; font-size: 20px; font-weight: 600;">Local Service Offline</h2>
-    <p style="color: #94a3b8; font-size: 14px; line-height: 1.5; margin: 0 0 16px 0;">Proxync public tunnel is <b style="color: #f8fafc;">active</b> in standby mode. Waiting for your local server on <span style="background:#1e293b; padding:2px 8px; border-radius:4px; color:#38bdf8; font-family:monospace; font-weight:600;">port {}</span> to respond.</p>
-    <p style="color: #64748b; font-size: 12px; margin: 0;">Start or restart your local development server to resume live traffic on this URL.</p>
-  </div>
-</body>
-</html>"#,
-                            local_port
-                        );
-                        let resp = format!(
-                            "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            html_body.len(),
-                            html_body
-                        );
-                        let _ = client_stream.write_all(resp.as_bytes()).await;
-                        let _ = client_stream.shutdown().await;
-                        return;
-                    }
-                };
-
-                // 1. Detect WebSocket Upgrade requests (Vite HMR, Next Turbopack, Socket.io, NestJS, etc.)
-                let is_ws_upgrade = header_str.lines().any(|l| {
-                    let ll = l.to_lowercase();
-                    ll.starts_with("upgrade:") && ll.contains("websocket")
-                }) || header_str.lines().any(|l| {
-                    let ll = l.to_lowercase();
-                    ll.starts_with("connection:") && ll.contains("upgrade")
-                });
-
-                // 2. Detect SSE (Server-Sent Events) streams
-                let is_sse = header_str.lines().any(|l| {
-                    let ll = l.to_lowercase();
-                    ll.starts_with("accept:") && ll.contains("text/event-stream")
-                });
-
-                // 3. Enforce upload size cap (50 MB)
-                let mut content_length: usize = 0;
-                for line in header_str.lines() {
-                    let lower = line.to_lowercase();
-                    if lower.starts_with("content-length:") {
-                        if let Some((_, val)) = line.split_once(':') {
-                            if let Ok(len) = val.trim().parse::<usize>() {
-                                content_length = len;
-                            }
-                        }
-                    }
-                }
-                if content_length > MAX_UPLOAD_BODY_BYTES {
-                    let err_json = "{\"error\":\"Upload limit exceeded. Proxync limits uploads to 50 MB per request.\"}";
-                    let resp = format!(
-                        "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        err_json.len(),
-                        err_json
-                    );
-                    let _ = client_stream.write_all(resp.as_bytes()).await;
-                    let _ = client_stream.shutdown().await;
-                    return;
-                }
-
-                // 4. Header normalization & forwarding headers injection
-                let mut incoming_host = String::new();
-                let mut modified_headers = Vec::new();
-                let mut safe_headers = HashMap::new();
-                let mut method = "GET".to_string();
-                let mut path = "/".to_string();
-
-                for (idx, line) in header_str.lines().enumerate() {
-                    if idx == 0 {
-                        let parts: Vec<&str> = line.split_whitespace().collect();
-                        if parts.len() >= 2 {
-                            method = parts[0].to_string();
-                            path = parts[1].to_string();
-                        }
-                        modified_headers.push(line.to_string());
-                        continue;
-                    }
-                    if let Some((k, v)) = line.split_once(':') {
-                        let key = k.trim();
-                        let val = v.trim();
-                        let lower_key = key.to_lowercase();
-                        if lower_key == "host" {
-                            incoming_host = val.to_string();
-                            modified_headers.push(format!("Host: localhost:{}", local_port));
-                        } else if lower_key == "origin" {
-                            // Rewrite Origin to match local dev server host so WebSocket origin checks pass
-                            modified_headers.push(format!("Origin: http://localhost:{}", local_port));
-                        } else if is_ws_upgrade && (lower_key == "connection" || lower_key == "upgrade" || lower_key.starts_with("sec-websocket-")) {
-                            // Preserve WebSocket headers verbatim
-                            modified_headers.push(line.to_string());
-                        } else if !is_ws_upgrade && !is_sse && lower_key == "connection" {
-                            modified_headers.push("Connection: close".to_string());
-                        } else if auth_clone.is_some() && lower_key == "authorization" {
-                            // Strip gatekeeper Basic Auth credentials so they don't collide with local app auth
-                        } else {
-                            modified_headers.push(line.to_string());
-                        }
-
-                        let display_val = if lower_key == "authorization" || lower_key == "cookie" || lower_key == "set-cookie" || lower_key == "x-api-key" || lower_key == "api-key" {
-                            "[REDACTED]".to_string()
-                        } else {
-                            val.to_string()
-                        };
-                        safe_headers.insert(key.to_string(), display_val);
-                    }
-                }
-
-                // Inject Forwarded headers for reverse proxying
-                modified_headers.push("X-Forwarded-Proto: https".to_string());
-                modified_headers.push("X-Forwarded-For: 127.0.0.1".to_string());
-                if !incoming_host.is_empty() {
-                    modified_headers.push(format!("X-Forwarded-Host: {}", incoming_host));
-                }
-                if !is_ws_upgrade && !is_sse && !modified_headers.iter().any(|h| h.to_lowercase().starts_with("connection:")) {
-                    modified_headers.push("Connection: close".to_string());
-                }
-
-                let modified_headers_str = format!("{}\r\n\r\n", modified_headers.join("\r\n"));
-                let body_bytes = &req_buf[header_end_pos..];
-
-                let req_id = format!("req-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
-                let body_preview = String::from_utf8_lossy(&body_bytes[..body_bytes.len().min(4096)]).trim().to_string();
-
-                let _ = tx_clone.send(ProxyncEvent::RequestLog {
-                    id: req_id.clone(),
-                    method: method.clone(),
-                    path: path.clone(),
-                    port: local_port,
-                    headers: serde_json::json!(safe_headers),
-                    body_preview,
-                    tunnel_id: None,
-                    timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
-                });
-
-                let start_instant = std::time::Instant::now();
-
-                let (mut client_read, mut client_write) = client_stream.into_split();
-                let (mut target_read, mut target_write) = target_stream.into_split();
-
-                if target_write.write_all(modified_headers_str.as_bytes()).await.is_err() {
-                    return;
-                }
-                if !body_bytes.is_empty() {
-                    if target_write.write_all(body_bytes).await.is_err() {
-                        return;
-                    }
-                }
-
-                // Stream remaining request body from client to target if needed.
-                // For WebSocket or multi-chunk uploads, stream concurrently to prevent full-duplex TCP deadlock.
-                let upload_task = if is_ws_upgrade {
-                    Some(tokio::spawn(async move {
-                        let _ = tokio::io::copy(&mut client_read, &mut target_write).await;
-                        let _ = target_write.shutdown().await;
-                    }))
-                } else if content_length > body_bytes.len() {
-                    let remaining = content_length - body_bytes.len();
-                    Some(tokio::spawn(async move {
-                        let mut limited = tokio::io::AsyncReadExt::take(client_read, remaining as u64);
-                        let _ = tokio::io::copy(&mut limited, &mut target_write).await;
-                        let _ = target_write.shutdown().await;
-                    }))
-                } else {
-                    None
-                };
-
-                // Read initial response chunk to capture HTTP status code and latency duration
-                let mut res_buf = vec![0u8; 16384];
-                let mut n_res = match target_read.read(&mut res_buf).await {
-                    Ok(bytes) if bytes > 0 => bytes,
-                    _ => {
-                        if let Some(task) = upload_task {
-                            task.abort();
-                        }
-                        return;
-                    }
-                };
-
-                let mut status: u16 = 200;
-                let mut response_content_length: Option<usize> = None;
-                let mut no_body_expected = method == "HEAD";
-                let mut is_chunked = false;
-                if !is_ws_upgrade && !is_sse {
-                    if let Some(pos) = res_buf[..n_res].windows(4).position(|w| w == b"\r\n\r\n") {
-                        let header_end = pos + 4;
-                        let header_section = String::from_utf8_lossy(&res_buf[..header_end]);
-                        if let Some(status_line) = header_section.lines().next() {
-                            let parts: Vec<&str> = status_line.split_whitespace().collect();
-                            if parts.len() >= 2 {
-                                if let Ok(code) = parts[1].parse::<u16>() {
-                                    status = code;
-                                }
-                            }
-                        }
-
-                        no_body_expected = method == "HEAD" || status == 204 || status == 304 || (100..=199).contains(&status);
-                        let mut is_json = false;
-                        for line in header_section.lines().skip(1) {
-                            let lower = line.to_ascii_lowercase();
-                            if lower.starts_with("content-length:") {
-                                if let Some((_, val)) = line.split_once(':') {
-                                    if let Ok(len) = val.trim().parse::<usize>() {
-                                        response_content_length = Some(len);
-                                        if len == 0 {
-                                            no_body_expected = true;
-                                        }
-                                    }
-                                }
-                            } else if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
-                                is_chunked = true;
-                            } else if lower.starts_with("content-type:") && lower.contains("json") {
-                                is_json = true;
-                            }
-                        }
-
-                        // ponytail: only wait for body chunk if response expects a body and is JSON (schema drift engine).
-                        // Non-JSON, 304, 204, HEAD, and Content-Length: 0 bypass immediately with 0ms delay.
-                        const BODY_CHUNK_TIMEOUT_MS: u64 = 15;
-                        if !no_body_expected && is_json && header_end == n_res && n_res < res_buf.len() {
-                            if let Ok(Ok(extra)) = tokio::time::timeout(
-                                std::time::Duration::from_millis(BODY_CHUNK_TIMEOUT_MS),
-                                target_read.read(&mut res_buf[n_res..]),
-                            ).await {
-                                n_res += extra;
-                            }
-                        }
-                    }
-                }
-
-                let duration_ms = start_instant.elapsed().as_millis() as u64;
-                let res_str = String::from_utf8_lossy(&res_buf[..n_res]);
-                if status == 200 {
-                    if let Some(status_line) = res_str.lines().next() {
-                        let parts: Vec<&str> = status_line.split_whitespace().collect();
-                        if parts.len() >= 2 {
-                            if let Ok(code) = parts[1].parse::<u16>() {
-                                status = code;
-                            }
-                        }
-                    }
-                }
-
-                // ── Response Body Preview Extraction (Schema Drift Engine) ──────────────────
-                // ponytail: 4 KB IPC cap — high-frequency Tauri events; upgrade path: expose
-                // cap as configurable AppSettings field if users need larger previews.
-                const RESP_BODY_PREVIEW_BYTES: usize = 4096;
-
-                let (response_headers_map, response_body_preview): (serde_json::Value, Option<String>) = {
-                    if is_ws_upgrade || is_sse {
-                        // Never capture streaming protocols — bidirectional relay follows immediately
-                        (serde_json::json!({}), None)
-                    } else {
-                        let header_body_parts: Vec<&str> = res_str.splitn(2, "\r\n\r\n").collect();
-                        let resp_header_section = header_body_parts.get(0).copied().unwrap_or("");
-                        let resp_body_section   = header_body_parts.get(1).copied().unwrap_or("");
-
-                        // Parse response headers into a JSON map (skip status line at index 0)
-                        let mut resp_hdrs = serde_json::Map::new();
-                        let mut content_type_val = String::new();
-                        let mut content_encoding_val = String::new();
-                        for line in resp_header_section.lines().skip(1) {
-                            if let Some((k, v)) = line.split_once(':') {
-                                let key_lc = k.trim().to_lowercase();
-                                let val    = v.trim().to_string();
-                                if key_lc == "content-type" { content_type_val = val.clone(); }
-                                if key_lc == "content-encoding" { content_encoding_val = val.clone(); }
-                                resp_hdrs.insert(k.trim().to_string(), serde_json::Value::String(val));
-                            }
-                        }
-
-                        // Only capture body preview for JSON and when not compressed with gzip/br/deflate
-                        let is_json = content_type_val.to_lowercase().contains("json");
-                        let is_compressed = !content_encoding_val.is_empty() && content_encoding_val != "identity";
-
-                        let body_preview = if is_json && !is_compressed && !resp_body_section.is_empty() {
-                            let preview: String = resp_body_section
-                                .trim()
-                                .chars()
-                                .take(RESP_BODY_PREVIEW_BYTES)
-                                .collect();
-                            if preview.is_empty() { None } else { Some(preview) }
-                        } else {
-                            None
-                        };
-
-                        (serde_json::Value::Object(resp_hdrs), body_preview)
-                    }
-                };
-
-                let _ = tx_clone.send(ProxyncEvent::ResponseLog {
-                    id: req_id.clone(),
-                    request_id: req_id.clone(),
-                    status,
-                    duration_ms,
-                    response_headers: response_headers_map,
-                    response_body_preview,
-                    timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
-                });
-
-                if client_write.write_all(&res_buf[..n_res]).await.is_err() {
-                    if let Some(task) = upload_task {
-                        task.abort();
-                    }
-                    return;
-                }
-
-                // Stream remaining response traffic to client
-                if !is_ws_upgrade && !is_sse {
-                    if no_body_expected {
-                        // 0 body bytes expected: close client write half immediately with 0ms wait
-                        let _ = client_write.shutdown().await;
-                    } else if let Some(total_len) = response_content_length {
-                        let body_already_in_buf = if let Some(pos) = res_buf[..n_res].windows(4).position(|w| w == b"\r\n\r\n") {
-                            n_res.saturating_sub(pos + 4)
-                        } else {
-                            0
-                        };
-                        let remaining_body_bytes = total_len.saturating_sub(body_already_in_buf);
-                        if remaining_body_bytes > 0 {
-                            let mut limited_target_read = tokio::io::AsyncReadExt::take(target_read, remaining_body_bytes as u64);
-                            let _ = tokio::io::copy(&mut limited_target_read, &mut client_write).await;
-                        }
-                        let _ = client_write.shutdown().await;
-                    } else if is_chunked {
-                        // Transfer-Encoding: chunked (Next.js SSR HTML, dynamic pages).
-                        // Terminate the instant the final chunk (0\r\n\r\n) is forwarded,
-                        // eliminating the 5-second hang waiting for target server keep-alive idle timeout!
-                        let mut chunk_parser = ChunkedBodyParser::new();
-                        let body_already_in_buf = if let Some(pos) = res_buf[..n_res].windows(4).position(|w| w == b"\r\n\r\n") {
-                            &res_buf[pos + 4..n_res]
-                        } else {
-                            &[]
-                        };
-
-                        if !body_already_in_buf.is_empty() {
-                            chunk_parser.feed(body_already_in_buf);
-                        }
-
-                        if !chunk_parser.is_done() {
-                            let mut chunk_buf = vec![0u8; 16384];
-                            while !chunk_parser.is_done() {
-                                let n = match target_read.read(&mut chunk_buf).await {
-                                    Ok(bytes) if bytes > 0 => bytes,
-                                    _ => break,
-                                };
-                                if client_write.write_all(&chunk_buf[..n]).await.is_err() {
-                                    break;
-                                }
-                                if chunk_parser.feed(&chunk_buf[..n]) {
-                                    break;
-                                }
-                            }
-                        }
-                        let _ = client_write.shutdown().await;
-                    } else {
-                        // Chunked or unknown length: copy until target reaches EOF
-                        let _ = tokio::io::copy(&mut target_read, &mut client_write).await;
-                        let _ = client_write.shutdown().await;
-                    }
-                } else {
-                    // WebSocket or SSE: continuous stream until either side closes
-                    let _ = tokio::io::copy(&mut target_read, &mut client_write).await;
-                    let _ = client_write.shutdown().await;
-                }
-
-                if let Some(task) = upload_task {
-                    task.abort();
-                }
+                proxy_one_request(
+                    client_stream,
+                    &peer_ip,
+                    Some(local_port),
+                    None,
+                    local_port,
+                    auth_clone,
+                    rate_limiter_clone,
+                    tx_clone,
+                ).await;
             });
         }
     });
@@ -1200,6 +736,672 @@ pub async fn start_proxy_with_auth(
     Ok(proxy_port)
 }
 
+
+// ── Path-prefix routing ──────────────────────────────────────────────────────
+
+/// A path prefix → local port mapping for multi-service tunneling via a single tunnel domain.
+/// Used by [`start_path_router`].
+#[derive(Clone, Debug)]
+pub struct RouteEntry {
+    /// URL path prefix, e.g. `"/api"` or `"/"`. Always starts with '/'.
+    pub prefix: String,
+    /// Local port of the target service.
+    pub port: u16,
+}
+
+/// Parse a `"PREFIX:PORT"` string into a [`RouteEntry`].
+///
+/// # Examples
+/// ```
+/// let r = proxync_core::proxy::parse_route("/api:8080").unwrap();
+/// assert_eq!(r.prefix, "/api");
+/// assert_eq!(r.port, 8080);
+/// ```
+pub fn parse_route(s: &str) -> Result<RouteEntry, String> {
+    let (prefix_raw, port_str) = s.rsplit_once(':')
+        .ok_or_else(|| format!("Invalid --route '{}': expected PREFIX:PORT (e.g. /api:8080)", s))?;
+    let port: u16 = port_str.trim().parse()
+        .map_err(|_| format!("Invalid port in --route '{}': '{}' is not a valid port number", s, port_str))?;
+    if port == 0 {
+        return Err(format!("Invalid port in --route '{}': port must be between 1 and 65535", s));
+    }
+    let trimmed = prefix_raw.trim();
+    if trimmed.starts_with("//") {
+        return Err(format!("Invalid --route '{}': prefix cannot start with '//' (protocol-relative redirect risk)", s));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c == '?' || c == '#' || c == '\r' || c == '\n') {
+        return Err(format!("Invalid --route '{}': prefix cannot contain whitespace, '?', or '#'", s));
+    }
+    let mut prefix = if trimmed.starts_with('/') { trimmed.to_string() } else { format!("/{}", trimmed) };
+    if prefix.len() > 1 {
+        prefix = prefix.trim_end_matches('/').to_string();
+        if prefix.is_empty() {
+            prefix = "/".to_string();
+        }
+    }
+    if prefix.starts_with("//") {
+        return Err(format!("Invalid --route '{}': prefix cannot start with '//' (protocol-relative redirect risk)", s));
+    }
+    Ok(RouteEntry { prefix, port })
+}
+
+/// Normalize a request target per RFC 7230 §5.3.2: strip `scheme://authority`
+/// only for absolute-form URIs (those that do NOT start with `/`).
+fn normalize_request_target(path: &str) -> &str {
+    if !path.starts_with('/') {
+        if let Some(idx) = path.find("://") {
+            return path[idx + 3..]
+                .find('/')
+                .map(|i| &path[idx + 3 + i..])
+                .unwrap_or("/");
+        }
+    }
+    path
+}
+
+/// Longest-prefix match: returns the best matching route for a request path.
+/// `"/"` is a catch-all; longer prefixes always win.
+pub fn match_route<'a>(routes: &'a [RouteEntry], path: &str) -> Option<&'a RouteEntry> {
+    let path = normalize_request_target(path);
+    let path_only = path.split('?').next().unwrap_or(path);
+    routes
+        .iter()
+        .filter(|r| {
+            if r.prefix == "/" { return true; }
+            path_only == r.prefix || path_only.starts_with(&format!("{}/", r.prefix))
+        })
+        .max_by_key(|r| r.prefix.len())
+}
+
+/// Start a path-routing local proxy that fans out to multiple local services based on URL
+/// path prefix. A **single ephemeral port** is returned; point the SSH tunnel at that port.
+/// Gateway and Caddy need **zero changes**.
+///
+/// Route matching uses longest-prefix wins:
+/// ```text
+/// routes = [("/api", 8080), ("/", 3000)]
+/// GET /api/users  → :8080   (full path forwarded, no stripping)
+/// GET /           → :3000
+/// ```
+pub async fn start_path_router(
+    tx: EventSender,
+    routes: Vec<RouteEntry>,
+    basic_auth: Option<String>,
+) -> Result<u16, String> {
+    if routes.is_empty() {
+        return Err("start_path_router requires at least one route".to_string());
+    }
+
+    // Validate no duplicate route prefixes exist in the route table
+    let mut seen_prefixes = std::collections::HashSet::new();
+    for r in &routes {
+        if !seen_prefixes.insert(&r.prefix) {
+            return Err(format!("Duplicate route prefix '{}' specified in route table.", r.prefix));
+        }
+    }
+
+    // Primary port: used for liveness events, error-page display, and stop_proxy key.
+    let primary_port = routes[0].port;
+
+    {
+        let mut map = PROXY_HANDLES.lock().await;
+        if let Some((_, old_handles)) = map.remove(&primary_port) {
+            for h in old_handles { h.abort(); }
+        }
+    }
+
+    let auth_expected: Option<Arc<(String, String)>> = match basic_auth {
+        Some(cred) if !cred.trim().is_empty() => {
+            let (u, p) = parse_basic_auth_credentials(&cred)?;
+            Some(Arc::new((u, p)))
+        }
+        _ => None,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
+    let router_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+
+    // Liveness probe across all unique routed ports
+    let unique_ports: Vec<u16> = {
+        let mut set = std::collections::BTreeSet::new();
+        for r in &routes {
+            set.insert(r.port);
+        }
+        set.into_iter().collect()
+    };
+
+    let routes = Arc::new(routes);
+    let rate_limiter = Arc::new(Mutex::new(AuthRateLimiter::new()));
+    let proxy_tx = tx.clone();
+
+    let listener_handle = tokio::spawn(async move {
+        while let Ok((client_stream, peer_addr)) = listener.accept().await {
+            let _ = client_stream.set_nodelay(true);
+            let tx_clone = proxy_tx.clone();
+            let auth_clone = auth_expected.clone();
+            let rl_clone = rate_limiter.clone();
+            let peer_ip = peer_addr.ip().to_string();
+            let routes_clone = routes.clone();
+
+            tokio::spawn(async move {
+                proxy_one_request(
+                    client_stream,
+                    &peer_ip,
+                    None,               // target resolved per-request
+                    Some(&routes_clone),
+                    primary_port,
+                    auth_clone,
+                    rl_clone,
+                    tx_clone,
+                ).await;
+            });
+        }
+    });
+
+    let liveness_tx = tx.clone();
+    let liveness_handle = tokio::spawn(async move {
+        tokio::time::sleep(tokio::time::Duration::from_millis(1200)).await;
+        let mut last_port_alive: std::collections::BTreeMap<u16, bool> =
+            unique_ports.iter().map(|&pt| (pt, true)).collect();
+        loop {
+            tokio::time::sleep(tokio::time::Duration::from_millis(3000)).await;
+            for &pt in &unique_ports {
+                let is_v4 = tokio::time::timeout(
+                    tokio::time::Duration::from_millis(250),
+                    TcpStream::connect(format!("127.0.0.1:{}", pt)),
+                )
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false);
+
+                let alive = if is_v4 {
+                    true
+                } else {
+                    tokio::time::timeout(
+                        tokio::time::Duration::from_millis(250),
+                        TcpStream::connect(format!("[::1]:{}", pt)),
+                    )
+                    .await
+                    .map(|r| r.is_ok())
+                    .unwrap_or(false)
+                };
+
+                let prev = last_port_alive.insert(pt, alive).unwrap_or(true);
+                if alive != prev {
+                    let _ = liveness_tx.send(ProxyncEvent::TunnelStatusChanged {
+                        port: pt,
+                        status: if alive { "ACTIVE" } else { "STANDBY" }.to_string(),
+                    });
+                }
+            }
+        }
+    });
+
+    PROXY_HANDLES.lock().await.insert(primary_port, (router_port, vec![listener_handle, liveness_handle]));
+    Ok(router_port)
+}
+
+/// Core per-connection HTTP proxy handler shared by both `start_proxy_with_auth` (single-port)
+/// and `start_path_router` (multi-port).
+///
+/// - `fixed_target`: `Some(port)` for single-service, `None` to resolve via `routes`.
+/// - `routes`: route table used when `fixed_target` is `None`.
+/// - `display_port`: shown in error pages and liveness events.
+#[allow(clippy::too_many_arguments)]
+async fn proxy_one_request(
+    mut client_stream: TcpStream,
+    peer_ip: &str,
+    fixed_target: Option<u16>,
+    routes: Option<&[RouteEntry]>,
+    display_port: u16,
+    auth_clone: Option<Arc<(String, String)>>,
+    rate_limiter_clone: Arc<Mutex<AuthRateLimiter>>,
+    tx_clone: EventSender,
+) {
+    // ponytail: dynamic header reading until \r\n\r\n; 2 MB cap; 15s Slowloris defence
+    const MAX_HEADER_BYTES: usize = 2 * 1024 * 1024;
+    const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    let mut req_buf = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 8192];
+    let mut header_end: Option<usize> = None;
+
+    let read_headers = async {
+        loop {
+            let n = match client_stream.read(&mut tmp).await {
+                Ok(b) if b > 0 => b,
+                _ => break,
+            };
+            req_buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                break;
+            }
+            if req_buf.len() > MAX_HEADER_BYTES {
+                let _ = client_stream.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n").await;
+                let _ = client_stream.shutdown().await;
+                return;
+            }
+        }
+    };
+    if tokio::time::timeout(HEADER_READ_TIMEOUT, read_headers).await.is_err() {
+        let _ = client_stream.write_all(b"HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n").await;
+        let _ = client_stream.shutdown().await;
+        return;
+    }
+    let hdr_end = match header_end { Some(p) => p, None => return };
+    let header_str = String::from_utf8_lossy(&req_buf[..hdr_end]);
+
+    // ── Basic Auth gate ───────────────────────────────────────────────────────
+    if let Some(ref expected) = auth_clone {
+        let client_ip = extract_client_ip(&header_str, peer_ip);
+        let now = std::time::Instant::now();
+        let has_auth = has_authorization_header(&header_str);
+        let is_valid = verify_basic_auth(&header_str, &expected.0, &expected.1);
+        if is_valid {
+            rate_limiter_clone.lock().await.record_success(&client_ip);
+        } else {
+            let locked = { rate_limiter_clone.lock().await.is_locked(&client_ip, now) };
+            if let Some((secs, tier)) = locked {
+                serve_429_lockout(&mut client_stream, secs, tier, display_port).await;
+                return;
+            }
+            if has_auth {
+                let info = { rate_limiter_clone.lock().await.record_failure(&client_ip, now) };
+                tokio::time::sleep(std::time::Duration::from_millis(AUTH_FAILED_DELAY_MS)).await;
+                if let Some((secs, tier)) = info {
+                    serve_429_lockout(&mut client_stream, secs, tier, display_port).await;
+                } else {
+                    serve_401_unauthorized(&mut client_stream, display_port).await;
+                }
+            } else {
+                serve_401_unauthorized(&mut client_stream, display_port).await;
+            }
+            return;
+        }
+    }
+
+    // ── Header inspection (needed before route redirect decision) ─────────────
+    let is_ws_upgrade = header_str.lines().any(|l| {
+        let ll = l.to_lowercase(); ll.starts_with("upgrade:") && ll.contains("websocket")
+    });
+    let accepts_html = header_str.lines().any(|l| {
+        let ll = l.to_lowercase(); ll.starts_with("accept:") && ll.contains("text/html")
+    });
+    let req_line_parts: Vec<&str> = header_str.lines().next()
+        .map(|l| l.split_whitespace().collect())
+        .unwrap_or_default();
+    let req_method = req_line_parts.first().copied().unwrap_or("GET");
+    let req_path = req_line_parts.get(1).copied().unwrap_or("/");
+
+    // ── Resolve target port ───────────────────────────────────────────────────
+    let local_port = if let Some(p) = fixed_target {
+        p
+    } else if let Some(tbl) = routes {
+        match match_route(tbl, req_path) {
+            Some(r) => {
+                let raw_path = normalize_request_target(req_path);
+                let (path_part, query_part) = match raw_path.find('?') {
+                    Some(i) => (&raw_path[..i], &raw_path[i..]),
+                    None => (raw_path, ""),
+                };
+                // Redirect only browser HTML GET/HEAD navigations (never WS, CORS OPTIONS, or POST webhooks)
+                let should_redirect = r.prefix != "/"
+                    && path_part == r.prefix
+                    && !is_ws_upgrade
+                    && accepts_html
+                    && (req_method == "GET" || req_method == "HEAD");
+                if should_redirect {
+                    let redirect_location = format!("{}/{}", r.prefix, query_part);
+                    let mut safe_headers: HashMap<String, String> = HashMap::new();
+                    for line in header_str.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            let key = k.trim();
+                            let lk = key.to_lowercase();
+                            let val = if matches!(lk.as_str(), "authorization"|"cookie"|"set-cookie"|"x-api-key"|"api-key") {
+                                "[REDACTED]".to_string()
+                            } else {
+                                v.trim().to_string()
+                            };
+                            safe_headers.insert(key.to_string(), val);
+                        }
+                    }
+                    let req_id = format!("req-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+                    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+                    let _ = tx_clone.send(ProxyncEvent::RequestLog {
+                        id: req_id.clone(),
+                        method: req_method.to_string(),
+                        path: req_path.to_string(),
+                        port: r.port,
+                        headers: serde_json::json!(safe_headers),
+                        body_preview: String::new(),
+                        tunnel_id: None,
+                        timestamp: now_ms,
+                    });
+                    let _ = tx_clone.send(ProxyncEvent::ResponseLog {
+                        id: req_id.clone(),
+                        request_id: req_id,
+                        status: 307,
+                        duration_ms: 0,
+                        response_headers: serde_json::json!({ "Location": redirect_location }),
+                        response_body_preview: None,
+                        timestamp: now_ms,
+                    });
+                    let resp = format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        redirect_location
+                    );
+                    let _ = client_stream.write_all(resp.as_bytes()).await;
+                    let _ = client_stream.shutdown().await;
+                    return;
+                }
+                r.port
+            }
+            None => {
+                let _ = client_stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 36\r\nConnection: close\r\n\r\nNo route matched this path prefix.\r\n"
+                ).await;
+                let _ = client_stream.shutdown().await;
+                return;
+            }
+        }
+    } else {
+        display_port
+    };
+
+    // ── Connect to local service ──────────────────────────────────────────────
+    const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+    let target_res = tokio::time::timeout(CONNECT_TIMEOUT, async {
+        match TcpStream::connect(format!("127.0.0.1:{}", local_port)).await {
+            Ok(s) => Ok(s),
+            Err(_) => TcpStream::connect(format!("[::1]:{}", local_port)).await,
+        }
+    }).await;
+    let target_stream = match target_res {
+        Ok(Ok(s)) => { let _ = s.set_nodelay(true); s }
+        _ => {
+            // Serve branded 502 standby page
+            let body = format!(
+                "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>502 | Proxync</title></head>\
+                 <body style=\"font-family:system-ui;background:#0b0f19;color:#f8fafc;display:flex;align-items:center;\
+                 justify-content:center;height:100vh;margin:0\">\
+                 <div style=\"text-align:center;padding:36px;background:#151d2f;border-radius:16px;border:1px solid #1e293b\">\
+                 <div style=\"font-size:36px\">🟡</div>\
+                 <h2 style=\"color:#f59e0b\">Local Service Offline</h2>\
+                 <p style=\"color:#94a3b8\">Tunnel active — waiting for port <code style=\"color:#38bdf8\">{}</code>.</p></div></body></html>",
+                local_port
+            );
+            let _ = client_stream.write_all(
+                format!("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes()
+            ).await;
+            let _ = client_stream.shutdown().await;
+            return;
+        }
+    };
+
+    // ── Header inspection ─────────────────────────────────────────────────────
+    let is_sse = header_str.lines().any(|l| {
+        let ll = l.to_lowercase(); ll.starts_with("accept:") && ll.contains("text/event-stream")
+    });
+
+    let is_req_chunked = header_str.lines().any(|l| {
+        let ll = l.to_lowercase();
+        ll.starts_with("transfer-encoding:") && ll.contains("chunked")
+    });
+    let mut content_length: usize = 0;
+    for line in header_str.lines() {
+        if line.to_lowercase().starts_with("content-length:") {
+            if let Some((_, v)) = line.split_once(':') {
+                if let Ok(n) = v.trim().parse::<usize>() { content_length = n; }
+            }
+        }
+    }
+    if content_length > MAX_UPLOAD_BODY_BYTES {
+        let msg = b"{\"error\":\"Upload limit exceeded (50 MB)\"}";
+        let _ = client_stream.write_all(
+            format!("HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", msg.len()).as_bytes()
+        ).await;
+        let _ = client_stream.write_all(msg).await;
+        let _ = client_stream.shutdown().await;
+        return;
+    }
+
+    // ── Rewrite & forward headers ─────────────────────────────────────────────
+    let mut incoming_host = String::new();
+    let mut out_headers: Vec<String> = Vec::new();
+    let mut safe_headers: HashMap<String, String> = HashMap::new();
+    let mut method = "GET".to_string();
+    let mut path = "/".to_string();
+
+    for (idx, line) in header_str.lines().enumerate() {
+        if idx == 0 {
+            let p: Vec<&str> = line.split_whitespace().collect();
+            if p.len() >= 2 { method = p[0].to_string(); path = p[1].to_string(); }
+            out_headers.push(line.to_string());
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim(); let val = v.trim();
+            let lk = key.to_lowercase();
+            if lk == "host" {
+                incoming_host = val.to_string();
+                out_headers.push(format!("Host: localhost:{}", local_port));
+            } else if lk == "origin" {
+                out_headers.push(format!("Origin: http://localhost:{}", local_port));
+            } else if is_ws_upgrade && (lk == "connection" || lk == "upgrade" || lk.starts_with("sec-websocket-")) {
+                out_headers.push(line.to_string());
+            } else if !is_ws_upgrade && !is_sse && lk == "connection" {
+                out_headers.push("Connection: close".to_string());
+            } else if is_req_chunked && lk == "content-length" {
+                // RFC 7230 §3.3.3: never forward both Content-Length and Transfer-Encoding: chunked
+            } else if auth_clone.is_some() && lk == "authorization" {
+                // strip gatekeeper credentials
+            } else {
+                out_headers.push(line.to_string());
+            }
+            let display_val = if matches!(lk.as_str(), "authorization"|"cookie"|"set-cookie"|"x-api-key"|"api-key") {
+                "[REDACTED]".to_string()
+            } else { val.to_string() };
+            safe_headers.insert(key.to_string(), display_val);
+        }
+    }
+    out_headers.push("X-Forwarded-Proto: https".to_string());
+    out_headers.push("X-Forwarded-For: 127.0.0.1".to_string());
+    if !incoming_host.is_empty() {
+        out_headers.push(format!("X-Forwarded-Host: {}", incoming_host));
+    }
+    if !is_ws_upgrade && !is_sse && !out_headers.iter().any(|h| h.to_lowercase().starts_with("connection:")) {
+        out_headers.push("Connection: close".to_string());
+    }
+
+    let out_header_str = format!("{}\r\n\r\n", out_headers.join("\r\n"));
+    let body_bytes = &req_buf[hdr_end..];
+
+    let req_id = format!("req-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+    let body_preview = String::from_utf8_lossy(&body_bytes[..body_bytes.len().min(4096)]).trim().to_string();
+    let _ = tx_clone.send(ProxyncEvent::RequestLog {
+        id: req_id.clone(), method: method.clone(), path: path.clone(), port: local_port,
+        headers: serde_json::json!(safe_headers), body_preview, tunnel_id: None,
+        timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
+    });
+    let start = std::time::Instant::now();
+
+    let (mut cr, mut cw) = client_stream.into_split();
+    let (mut tr, mut tw) = target_stream.into_split();
+
+    if tw.write_all(out_header_str.as_bytes()).await.is_err() { return; }
+    if !body_bytes.is_empty() && tw.write_all(body_bytes).await.is_err() { return; }
+
+    // Upload body streaming (concurrent for WS / large POST / chunked uploads)
+    let upload_task = if is_ws_upgrade {
+        Some(tokio::spawn(async move { let _ = tokio::io::copy(&mut cr, &mut tw).await; let _ = tw.shutdown().await; }))
+    } else if is_req_chunked {
+        let mut parser = ChunkedBodyParser::new();
+        let initial_len = body_bytes.len();
+        if !body_bytes.is_empty() {
+            parser.feed(body_bytes);
+        }
+        if !parser.is_done() {
+            let overflow_tx = tx_clone.clone();
+            let overflow_req_id = req_id.clone();
+            Some(tokio::spawn(async move {
+                let mut total = initial_len;
+                let mut cbuf = vec![0u8; 16384];
+                while !parser.is_done() && total < MAX_UPLOAD_BODY_BYTES {
+                    let n = match cr.read(&mut cbuf).await { Ok(b) if b > 0 => b, _ => break };
+                    total = total.saturating_add(n);
+                    if tw.write_all(&cbuf[..n]).await.is_err() { break; }
+                    if parser.feed(&cbuf[..n]) { break; }
+                }
+                if !parser.is_done() && total >= MAX_UPLOAD_BODY_BYTES {
+                    let _ = overflow_tx.send(ProxyncEvent::ResponseLog {
+                        id: overflow_req_id.clone(),
+                        request_id: overflow_req_id,
+                        status: 413,
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        response_headers: serde_json::json!({ "X-Proxync-Truncated": "upload-limit-exceeded" }),
+                        response_body_preview: Some("{\"error\":\"Upload limit exceeded (50 MB)\"}".to_string()),
+                        timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
+                    });
+                }
+                let _ = tw.shutdown().await;
+            }))
+        } else {
+            let _ = tw.shutdown().await;
+            None
+        }
+    } else if content_length > body_bytes.len() {
+        let rem = (content_length - body_bytes.len()) as u64;
+        Some(tokio::spawn(async move {
+            let mut lim = tokio::io::AsyncReadExt::take(cr, rem);
+            let _ = tokio::io::copy(&mut lim, &mut tw).await;
+            let _ = tw.shutdown().await;
+        }))
+    } else { None };
+
+    // Read first response chunk for status + latency
+    let mut res_buf = vec![0u8; 16384];
+    let mut n_res = match tr.read(&mut res_buf).await {
+        Ok(b) if b > 0 => b,
+        _ => { if let Some(t) = upload_task { t.abort(); } return; }
+    };
+
+    let mut status: u16 = 200;
+    let mut resp_cl: Option<usize> = None;
+    let mut no_body = method == "HEAD";
+    let mut is_chunked = false;
+
+    if !is_ws_upgrade && !is_sse {
+        if let Some(pos) = res_buf[..n_res].windows(4).position(|w| w == b"\r\n\r\n") {
+            let hdr = String::from_utf8_lossy(&res_buf[..pos + 4]);
+            if let Some(sl) = hdr.lines().next() {
+                let p: Vec<&str> = sl.split_whitespace().collect();
+                if p.len() >= 2 { if let Ok(c) = p[1].parse::<u16>() { status = c; } }
+            }
+            no_body = method == "HEAD" || status == 204 || status == 304 || (100..=199).contains(&status);
+            let mut is_json = false;
+            for line in hdr.lines().skip(1) {
+                let lo = line.to_ascii_lowercase();
+                if lo.starts_with("content-length:") {
+                    if let Some((_, v)) = line.split_once(':') {
+                        if let Ok(n) = v.trim().parse::<usize>() { resp_cl = Some(n); if n == 0 { no_body = true; } }
+                    }
+                } else if lo.starts_with("transfer-encoding:") && lo.contains("chunked") { is_chunked = true; }
+                  else if lo.starts_with("content-type:") && lo.contains("json") { is_json = true; }
+            }
+            const BODY_PEEK_MS: u64 = 15;
+            if !no_body && is_json && pos + 4 == n_res && n_res < res_buf.len() {
+                if let Ok(Ok(extra)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(BODY_PEEK_MS),
+                    tr.read(&mut res_buf[n_res..]),
+                ).await { n_res += extra; }
+            }
+        }
+    }
+
+    let duration_ms = start.elapsed().as_millis() as u64;
+    let res_str = String::from_utf8_lossy(&res_buf[..n_res]);
+    // Re-parse status in case first read missed status line
+    if status == 200 {
+        if let Some(sl) = res_str.lines().next() {
+            let p: Vec<&str> = sl.split_whitespace().collect();
+            if p.len() >= 2 { if let Ok(c) = p[1].parse::<u16>() { status = c; } }
+        }
+    }
+
+    // Response preview (schema drift engine — JSON only, 4 KB cap)
+    const PREVIEW_BYTES: usize = 4096;
+    let (resp_hdrs_json, resp_body_preview) = if is_ws_upgrade || is_sse {
+        (serde_json::json!({}), None)
+    } else {
+        let parts: Vec<&str> = res_str.splitn(2, "\r\n\r\n").collect();
+        let hdr_sec = parts.get(0).copied().unwrap_or("");
+        let body_sec = parts.get(1).copied().unwrap_or("");
+        let mut hdr_map = serde_json::Map::new();
+        let mut ct = String::new(); let mut ce = String::new();
+        for line in hdr_sec.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                let lk = k.trim().to_lowercase(); let val = v.trim().to_string();
+                if lk == "content-type" { ct = val.clone(); }
+                if lk == "content-encoding" { ce = val.clone(); }
+                hdr_map.insert(k.trim().to_string(), serde_json::Value::String(val));
+            }
+        }
+        let is_json = ct.to_lowercase().contains("json");
+        let is_compressed = !ce.is_empty() && ce != "identity";
+        let preview = if is_json && !is_compressed && !body_sec.is_empty() {
+            let p: String = body_sec.trim().chars().take(PREVIEW_BYTES).collect();
+            if p.is_empty() { None } else { Some(p) }
+        } else { None };
+        (serde_json::Value::Object(hdr_map), preview)
+    };
+
+    let _ = tx_clone.send(ProxyncEvent::ResponseLog {
+        id: req_id.clone(), request_id: req_id.clone(), status, duration_ms,
+        response_headers: resp_hdrs_json, response_body_preview: resp_body_preview,
+        timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
+    });
+
+    if cw.write_all(&res_buf[..n_res]).await.is_err() {
+        if let Some(t) = upload_task { t.abort(); } return;
+    }
+
+    // Stream remaining response
+    if !is_ws_upgrade && !is_sse {
+        if no_body {
+            let _ = cw.shutdown().await;
+        } else if let Some(total) = resp_cl {
+            let already = res_buf[..n_res].windows(4).position(|w| w == b"\r\n\r\n")
+                .map(|p| n_res.saturating_sub(p + 4)).unwrap_or(0);
+            let rem = total.saturating_sub(already);
+            if rem > 0 {
+                let mut lim = tokio::io::AsyncReadExt::take(tr, rem as u64);
+                let _ = tokio::io::copy(&mut lim, &mut cw).await;
+            }
+            let _ = cw.shutdown().await;
+        } else if is_chunked {
+            let mut parser = ChunkedBodyParser::new();
+            let body_start = res_buf[..n_res].windows(4).position(|w| w == b"\r\n\r\n")
+                .map(|p| &res_buf[p + 4..n_res]).unwrap_or(&[]);
+            if !body_start.is_empty() { parser.feed(body_start); }
+            if !parser.is_done() {
+                let mut cbuf = vec![0u8; 16384];
+                while !parser.is_done() {
+                    let n = match tr.read(&mut cbuf).await { Ok(b) if b > 0 => b, _ => break };
+                    if cw.write_all(&cbuf[..n]).await.is_err() { break; }
+                    if parser.feed(&cbuf[..n]) { break; }
+                }
+            }
+            let _ = cw.shutdown().await;
+        } else {
+            let _ = tokio::io::copy(&mut tr, &mut cw).await;
+            let _ = cw.shutdown().await;
+        }
+    } else {
+        let _ = tokio::io::copy(&mut tr, &mut cw).await;
+        let _ = cw.shutdown().await;
+    }
+    if let Some(t) = upload_task { t.abort(); }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1920,6 +2122,264 @@ mod tests {
         }
 
         stop_proxy(Some(target_port)).await;
+    }
+    #[test]
+    fn test_parse_route() {
+        let r1 = parse_route("/api:8080").unwrap();
+        assert_eq!(r1.prefix, "/api");
+        assert_eq!(r1.port, 8080);
+
+        // Normalize leading slash if omitted
+        let r2 = parse_route("auth:4000").unwrap();
+        assert_eq!(r2.prefix, "/auth");
+        assert_eq!(r2.port, 4000);
+
+        let r3 = parse_route("/:3000").unwrap();
+        assert_eq!(r3.prefix, "/");
+        assert_eq!(r3.port, 3000);
+
+        // Normalize trailing slash on non-root prefixes
+        let r4 = parse_route("/api/:8080").unwrap();
+        assert_eq!(r4.prefix, "/api");
+        assert_eq!(r4.port, 8080);
+
+        assert!(parse_route("invalid-no-port").is_err());
+        assert!(parse_route("/api:notaport").is_err());
+        assert!(parse_route("/api:0").is_err());
+        assert!(parse_route("//evil.com:8080").is_err());
+        assert!(parse_route("/api bad:8080").is_err());
+        assert!(parse_route("/api?x=1:8080").is_err());
+        assert!(parse_route("/api#frag:8080").is_err());
+    }
+
+    #[test]
+    fn test_match_route() {
+        let routes = vec![
+            parse_route("/:3000").unwrap(),
+            parse_route("/api:8080").unwrap(),
+            parse_route("/api/v2:9000").unwrap(),
+        ];
+
+        // Root catch-all
+        assert_eq!(match_route(&routes, "/") .unwrap().port, 3000);
+        assert_eq!(match_route(&routes, "/about").unwrap().port, 3000);
+        assert_eq!(match_route(&routes, "/app/dashboard").unwrap().port, 3000);
+
+        // Longest prefix matches
+        assert_eq!(match_route(&routes, "/api").unwrap().port, 8080);
+        assert_eq!(match_route(&routes, "/api/users").unwrap().port, 8080);
+        assert_eq!(match_route(&routes, "/api?key=val").unwrap().port, 8080);
+
+        // Specific sub-prefix wins over shorter prefix
+        assert_eq!(match_route(&routes, "/api/v2").unwrap().port, 9000);
+        assert_eq!(match_route(&routes, "/api/v2/items").unwrap().port, 9000);
+
+        // Absolute URIs from HTTP proxy clients (RFC 7230 §5.3.2)
+        assert_eq!(match_route(&routes, "http://example.com/api/users").unwrap().port, 8080);
+        assert_eq!(match_route(&routes, "http://localhost:3000/").unwrap().port, 3000);
+        assert_eq!(match_route(&routes, "https://api.proxync.dev:8443/api/v2/items").unwrap().port, 9000);
+        assert_eq!(match_route(&routes, "http://proxy.host/app/dashboard").unwrap().port, 3000);
+
+        // Origin-form URIs with http:// or https:// inside query params MUST NOT strip the route prefix
+        assert_eq!(match_route(&routes, "/api/auth?redirect_uri=http://localhost:3000/callback").unwrap().port, 8080);
+        assert_eq!(match_route(&routes, "/api/fetch?url=https://example.com/foo").unwrap().port, 8080);
+        assert_eq!(match_route(&routes, "/api/v2/proxy?target=http://internal:9000/").unwrap().port, 9000);
+    }
+
+    #[tokio::test]
+    async fn test_path_router_end_to_end() {
+        // Service 1: Frontend on ephemeral port
+        let fe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fe_port = fe_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = fe_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nFRONTEND";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // Service 2: Backend API on another ephemeral port
+        let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = api_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nBACKEND";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let routes = vec![
+            RouteEntry { prefix: "/api".to_string(), port: api_port },
+            RouteEntry { prefix: "/".to_string(), port: fe_port },
+        ];
+
+        let (tx, mut rx) = crate::events::create_event_channel();
+        let router_port = start_path_router(tx, routes, None).await.unwrap();
+
+        // 1. Request to "/" -> should hit FRONTEND (:fe_port)
+        {
+            let mut stream = TcpStream::connect(format!("127.0.0.1:{}", router_port)).await.unwrap();
+            stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+            let mut res = Vec::new();
+            stream.read_to_end(&mut res).await.unwrap();
+            let s = String::from_utf8_lossy(&res);
+            assert!(s.contains("200 OK"));
+            assert!(s.contains("FRONTEND"));
+        }
+
+        // 2. Request to "/api/users" -> should hit BACKEND (:api_port)
+        {
+            let mut stream = TcpStream::connect(format!("127.0.0.1:{}", router_port)).await.unwrap();
+            stream.write_all(b"GET /api/users HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+            let mut res = Vec::new();
+            stream.read_to_end(&mut res).await.unwrap();
+            let s = String::from_utf8_lossy(&res);
+            assert!(s.contains("200 OK"));
+            assert!(s.contains("BACKEND"));
+        }
+
+        // 2b. Origin-form query param with http:// must still route to BACKEND (:api_port)
+        {
+            let mut stream = TcpStream::connect(format!("127.0.0.1:{}", router_port)).await.unwrap();
+            stream.write_all(b"GET /api/auth?redirect_uri=http://localhost:3000/callback HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+            let mut res = Vec::new();
+            stream.read_to_end(&mut res).await.unwrap();
+            let s = String::from_utf8_lossy(&res);
+            assert!(s.contains("200 OK"));
+            assert!(s.contains("BACKEND"));
+        }
+
+        // 3. Browser GET "/api" (Accept: text/html, without trailing slash) -> 307 redirect to "/api/" + emits events
+        {
+            let mut stream = TcpStream::connect(format!("127.0.0.1:{}", router_port)).await.unwrap();
+            stream.write_all(b"GET /api HTTP/1.1\r\nHost: localhost\r\nAccept: text/html\r\n\r\n").await.unwrap();
+            let mut res = Vec::new();
+            stream.read_to_end(&mut res).await.unwrap();
+            let s = String::from_utf8_lossy(&res);
+            assert!(s.contains("307 Temporary Redirect"));
+            assert!(s.contains("Location: /api/"));
+        }
+
+        // 4. Browser GET "/api?key=val" -> 307 redirect preserving query
+        {
+            let mut stream = TcpStream::connect(format!("127.0.0.1:{}", router_port)).await.unwrap();
+            stream.write_all(b"GET /api?key=val HTTP/1.1\r\nHost: localhost\r\nAccept: text/html\r\n\r\n").await.unwrap();
+            let mut res = Vec::new();
+            stream.read_to_end(&mut res).await.unwrap();
+            let s = String::from_utf8_lossy(&res);
+            assert!(s.contains("307 Temporary Redirect"));
+            assert!(s.contains("Location: /api/?key=val"));
+        }
+
+        // 5. POST /api, OPTIONS /api, and WebSocket upgrade /api MUST NOT redirect
+        for req in [
+            "POST /api HTTP/1.1\r\nHost: localhost\r\nAccept: text/html\r\nContent-Length: 0\r\n\r\n",
+            "OPTIONS /api HTTP/1.1\r\nHost: localhost\r\nAccept: text/html\r\n\r\n",
+            "GET /api HTTP/1.1\r\nHost: localhost\r\nAccept: text/html\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            "GET /api HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n\r\n",
+        ] {
+            let mut stream = TcpStream::connect(format!("127.0.0.1:{}", router_port)).await.unwrap();
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut res = Vec::new();
+            stream.read_to_end(&mut res).await.unwrap();
+            let s = String::from_utf8_lossy(&res);
+            assert!(s.contains("200 OK"), "Expected 200 OK for {:?}, got: {}", req, s);
+            assert!(s.contains("BACKEND"));
+        }
+
+        // Confirm redirect emitted RequestLog + ResponseLog(307)
+        let mut saw_redirect_req = false;
+        let mut saw_redirect_res = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                ProxyncEvent::RequestLog { path, port, .. } if path == "/api" && port == api_port => saw_redirect_req = true,
+                ProxyncEvent::ResponseLog { status: 307, .. } => saw_redirect_res = true,
+                _ => {}
+            }
+        }
+        assert!(saw_redirect_req, "Expected RequestLog for 307 redirect");
+        assert!(saw_redirect_res, "Expected ResponseLog(307) for 307 redirect");
+
+        // 6. Non-WebSocket Connection: Upgrade header must NOT skip redirect on HTML GET /api
+        {
+            let mut stream = TcpStream::connect(format!("127.0.0.1:{}", router_port)).await.unwrap();
+            stream.write_all(b"GET /api HTTP/1.1\r\nHost: localhost\r\nAccept: text/html\r\nConnection: keep-alive, Upgrade\r\n\r\n").await.unwrap();
+            let mut res = Vec::new();
+            stream.read_to_end(&mut res).await.unwrap();
+            let s = String::from_utf8_lossy(&res);
+            assert!(s.contains("307 Temporary Redirect"), "Non-WS Upgrade must still redirect HTML GET, got: {}", s);
+        }
+
+        stop_proxy(Some(api_port)).await;
+    }
+
+    #[tokio::test]
+    async fn test_path_router_chunked_request_body_forwarded() {
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = echo_listener.accept().await {
+                let mut data = Vec::new();
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 { break; }
+                    data.extend_from_slice(&buf[..n]);
+                    if data.windows(5).any(|w| w == b"0\r\n\r\n") { break; }
+                }
+                let has_dual_cl = data.windows(15).any(|w| w.eq_ignore_ascii_case(b"content-length:"));
+                let ok = if data.windows(11).any(|w| w == b"hello world") && !has_dual_cl { "OK" } else { "BAD" };
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", ok.len(), ok);
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (tx, _rx) = crate::events::create_event_channel();
+        let router_port = start_path_router(tx, vec![RouteEntry { prefix: "/upload".to_string(), port: echo_port }], None).await.unwrap();
+
+        let mut stream = TcpStream::connect(format!("127.0.0.1:{}", router_port)).await.unwrap();
+        stream.write_all(b"POST /upload/item HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        stream.write_all(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").await.unwrap();
+
+        let mut res = Vec::new();
+        stream.read_to_end(&mut res).await.unwrap();
+        let s = String::from_utf8_lossy(&res);
+        assert!(s.contains("200 OK") && s.contains("OK"), "Expected chunked body to reach target, got: {}", s);
+
+        stop_proxy(Some(echo_port)).await;
+    }
+
+    #[tokio::test]
+    async fn test_stop_proxy_by_listen_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let (tx, _rx) = crate::events::create_event_channel();
+        let listen_port = start_path_router(tx, vec![RouteEntry { prefix: "/".to_string(), port: target_port }], None).await.unwrap();
+        assert_ne!(listen_port, target_port);
+        assert!(stop_proxy(Some(listen_port)).await, "stop_proxy should resolve and stop by ephemeral listen port");
+        assert!(!stop_proxy(Some(target_port)).await, "proxy should already be removed");
+    }
+
+    #[tokio::test]
+    async fn test_path_router_duplicate_prefix_rejection() {
+        let routes = vec![
+            RouteEntry { prefix: "/api".to_string(), port: 4000 },
+            RouteEntry { prefix: "/api".to_string(), port: 5002 },
+        ];
+        let tx = test_event_sender();
+        let res = start_path_router(tx, routes, None).await;
+        assert!(res.is_err());
+        let err = res.unwrap_err();
+        assert!(err.contains("Duplicate route prefix '/api'"));
     }
 }
 

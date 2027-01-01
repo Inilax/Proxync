@@ -2,6 +2,84 @@
 
 All notable changes to the Proxync workspace studio project are documented here.
 
+## [feature/develop-multi-service-stack-and-path-routing] - 2026-11-02 (Multi-Service Stack Orchestration & Path-Prefix Routing)
+- **Summary**:
+  - **Multi-Service Stack Orchestrator (packages/cli/src/commands/stack.rs, packages/cli/src/args.rs, packages/cli/src/main.rs)**: Added proxync stack [SERVICES...] command supporting multi-port microservice stacks (web:3000 api:8080), declarative config files (proxync.json), and automatic process reconnaissance detection. Runs concurrent tunnels with live tagged terminal streaming ([web] --> GET /, [api] --> POST /users) and single-keystroke graceful teardown.
+  - **Path-Prefix Router Engine (packages/core/src/proxy.rs)**: Implemented local reverse proxy routing engine (start_path_router, match_route, parse_route, RouteEntry) that multiplexes multiple local development services over a single unified public tunnel URL without requiring any cloud edge gateway or Caddy modifications. Implemented longest-prefix routing with root fallback.
+  - **Desktop GUI Multi-Port & Stack Management (packages/desktop/src/App.tsx, components/views/Dialogs.tsx, WorkspaceDashboardView.tsx, ProcessView.tsx, lib/types.ts)**: Integrated path-based routing and stack orchestration directly into the desktop studio UI:
+    - Added "Multi-Port Path Routing" accordion to DomainSelectDialog with quick-add chips for other detected processes and custom prefix/port routing.
+    - Created LaunchStackDialog modal enabling one-click orchestration of all detected local servers into either Unified URL (path routing) or Separate Subdomains (multi-tunnel stack) modes.
+    - Added Launch Stack button in WorkspaceDashboardView when 2+ running development servers are detected.
+    - Added route pill visualizations under public tunnel URLs in both WorkspaceDashboardView and ProcessView.
+    - Extended `Tunnel` interface with `routes?: string[]` and added `startProxyOrPathRouter` routing helper in `App.tsx`.
+  - **CLI Multi-Route Flags (packages/cli/src/args.rs, packages/cli/src/commands/tunnel.rs)**: Added repeatable --route PREFIX:PORT flag to proxync tunnel. Configured effective port resolution, preflight service probes for all routed ports, detached daemon worker route propagation, and enriched terminal route table display.
+  - **Public Port Filtering Utility (packages/core/src/recon.rs)**: Exposed pub fn is_dev_port() to allow CLI commands to filter active developer servers from system daemon ports.
+  - **Tauri IPC Command Binding (packages/desktop/src-tauri/src/proxy.rs, packages/desktop/src-tauri/src/lib.rs)**: Registered start_path_router command in Desktop Tauri runtime to enable microservice stack routing in the desktop studio.
+  - **Unit & Integration Tests (packages/core/src/proxy.rs)**: Added unit test coverage for route parsing (`test_parse_route`), longest-prefix matching (`test_match_route`), and multi-service routing execution.
+  - **P1 Encoding & BOM Sanitization (Core, CLI, Desktop)**: Stripped leading UTF-8 BOM headers (`\uFEFF`) and resolved Windows ANSI double-encoding mojibake across `proxy.rs`, `tunnel.rs`, `args.rs`, `serve.rs`, `bridge.rs`, `WorkspaceDashboardView.tsx`, and `CHANGELOG.md` (restoring clean UTF-8 unicode arrows `→`, checkmarks `✓`, status badges `🟡`, lock icons `🔒`, clipboard icons `📋`, and bullet separators `•`).
+  - **Dialog Icon Restoration (packages/desktop/src/components/views/Dialogs.tsx)**: Restored path routing and microservices icons (`🔀`), individual subdomain icons (`🌐`), and process selection checkmarks (`✓`) in `DomainSelectDialog` and `LaunchStackDialog`.
+  - **Absolute URI Normalization (packages/core/src/proxy.rs)**: Hardened `match_route` to strip scheme + authority from absolute URIs (e.g. `http://example.com/api/users`) forwarded by HTTP proxy clients per RFC 7230 §5.3.2, preventing premature drop to root `/`. Added unit test coverage.
+  - **Fail-Closed Router Binding in Desktop (packages/desktop/src/App.tsx)**: Configured `startProxyOrPathRouter` to throw and fail closed when explicit multi-service routes fail to bind, ensuring non-root backend service ports are not silently left unrouted.
+  - **Secondary Routed Port State in Workspace Hub & Discover Dialog (packages/desktop/src/components/views/WorkspaceDashboardView.tsx, packages/desktop/src/components/views/Dialogs.tsx, packages/desktop/src/App.tsx)**: Updated process cards and `DiscoverDialog` rows to detect when their port is an active/standby participant in another tunnel's multi-port route table (`t.routes`). Shows `ROUTED IN STACK` / `Already Exposed` status badges, renders the process's specific public path endpoint (e.g. `https://<DOMAIN>/api`) with 1-click clipboard copy and browser launch, links to the primary tunnel port (`:{localPort}`), and replaces the redundant 'Expose' action button with 'In Active Stack' to eliminate accidental duplicate tunnels.
+  - **Safe Secondary Card Affordance & Standby Visualization (packages/desktop/src/components/views/WorkspaceDashboardView.tsx)**: Replaced destructive click behavior on secondary service cards with an informational static chip for 'In Active Stack' with dedicated tooltip guidance. Added `STANDBY (STACK)` amber badge styling and amber border when any service in the stack goes offline.
+  - **Comprehensive Multi-Port Liveness Probing (packages/core/src/proxy.rs)**: Upgraded background health-check loop in `start_path_router` to probe all unique ports in the route table with IPv4 and IPv6 fallback, ensuring secondary service outages correctly transition the tunnel into `STANDBY`.
+  - **Process Detail Routed Subpath View & Safe Teardown (packages/desktop/src/components/views/ProcessView.tsx)**: Updated `isTunnelOpen`, `isActive`, and `isStandby` to recognize secondary routed ports; dynamically calculated `displayPublicUrl` matching the service's route prefix for display, browser launch, and clipboard copy; highlighted active route in route tags; labeled stop action as `Stop Stack (:{localPort})` with explicit confirmation prompt before tearing down the parent stack tunnel.
+  - **Duplicate Path Prefix Prevention (packages/desktop/src/components/views/Dialogs.tsx, packages/cli/src/commands/tunnel.rs, packages/core/src/proxy.rs)**: Enforced duplicate path prefix detection across GUI dialog, CLI `--route` parsing, and Core path router engine with red input highlighting, inline error alerts, and disabled launch state.
+  - **Subpath Relative Asset Resolution via Trailing Slash Redirect (packages/core/src/proxy.rs)**: Added `307 Temporary Redirect` scoped to non-WebSocket browser HTML `GET`/`HEAD` requests on exact subpath root matches without trailing slash (e.g. `/node` → `/node/`) while preserving query parameters and emitting `RequestLog`/`ResponseLog` events, ensuring browser-relative stylesheets and scripts resolve against the subpath without breaking WebSockets, CORS preflight (`OPTIONS`), or `POST` webhooks.
+  - **PR #331 Review Remediation (Core, CLI, Desktop, CHANGELOG)**:
+    - Removed cross-branch `feat/emergency-cve-release-automation` heading, emergency CVE force-update radar tags, and non-existent `.github/workflows/*` entries from `CHANGELOG.md` (P0).
+    - Added shared `normalize_request_target` helper in `packages/core/src/proxy.rs` so origin-form query parameters containing `http://` or `https://` are never misrouted to `/` (RFC 7230 §5.3.2).
+    - Updated `start_path_router` liveness monitoring to emit per-port `TunnelStatusChanged` events so a secondary outage no longer flips healthy primary services to `STANDBY`; updated `App.tsx`, `WorkspaceDashboardView.tsx`, and `ProcessView.tsx` to track `offlinePorts` and keep amber/cyan endpoint styling consistent.
+    - Updated CLI `tunnel.rs` to persist routed `port` on `[REQ]`/`[RES]` lines in `cli.log` (via a bounded `request_id -> port` map) and only trigger standby idle reaper when all monitored ports are offline; updated Desktop `App.tsx` `request:log` listener to attribute secondary routed traffic to its parent stack tunnel.
+    - Updated `LaunchStackDialog` to accept `tunnels` and `isViteProcess`, disabling already-live/in-stack and unsupported Vite ports; added shared `validateStackPorts` in `App.tsx` to validate all primary and routed ports before creating tunnels; counted actual succeeded tunnels in `launchStackIndividual`.
+    - Fixed `TunnelEntry::public_url_for_port` and `handle_open` for non-`/` primary routes, added tunnel rollback on partial failure in non-unified `proxync stack`, hardened `DomainSelectDialog` Quick Add prefix fallback (`|| 'service'`) and port range check (`1..=65535`), switched route splitting to `lastIndexOf(':')`/`rsplit_once(':')`, and rendered route pills in `WelcomeView.tsx`.
+    - Additional audit hardening: added proxy/remote-tunnel cleanup on launch failure in `App.tsx`, added active-tunnel/Vite/port-collision guards in `DomainSelectDialog`, added Vite check & removed unwired hotkey banner in `stack.rs`, and rejected port `0` / out-of-range ports in `parse_route` and `proxync stack`.
+    - Hardened council review fixes: blocked protocol-relative `//` prefixes and whitespace/`?`/`#` in `parse_route` and `Dialogs.tsx` (`normalizeRoutePrefix` + `getRoutePrefixError`), failed fast on malformed or empty-shape `proxync.json` instead of falling back to auto-recon, rejected per-service `basic_auth` in `proxync stack --unified`, added chunked request-body streaming (stripping co-existing `Content-Length` per RFC 7230 §3.3.3 and emitting `413` `ResponseLog` on overflow) in `proxy_one_request`, tightened `is_ws_upgrade` to require `Upgrade: websocket`, reset routing state on process switch and synced prefix error borders/`|| 'service'` fallback in `Dialogs.tsx`, fixed primary non-root URL and standby amber route text in `WorkspaceDashboardView.tsx`, used `public_url_for_port` in `proxync open`'s multi-tunnel prompt, added `"types": []` to `packages/desktop/tsconfig.json` to stop implicit `@types/estree` loading on OneDrive placeholders, updated `stop_proxy` to fall back to matching the ephemeral listen port (preventing leaked path routers/liveness probes on auto-expire/SSH-drop), routed `proxync --route ...` to `tunnel` in `preprocess_cli_args`, aligned `spawn_detached_tunnel` `effective_port` resolution with `handle_tunnel`, and explicitly eliminated the ~470-line duplicate request handler in `start_proxy_with_auth` by delegating it directly to `proxy_one_request` (giving single-port tunnels chunked upload streaming, `CL+TE` stripping, and overflow `413` logging from one shared choke point).
+  - **Route Registry Persistence & Sub-Service Blindness Fix (packages/core/src/registry.rs, packages/cli/src/commands/manage.rs, packages/cli/src/commands/tunnel.rs)**: Added `routes: Option<Vec<String>>` to `TunnelEntry`, updated `find_tunnel_by_port` to check routed ports to prevent duplicate tunnel creation, displayed route tags in `proxync ps`, added per-route liveness probing in `proxync status` and subpath URL resolution in `proxync open`, and fixed `tunnel.rs` log entries to use `effective_port` instead of `0` in `--route` mode.
+  - **Unified Stack Flag Parity & CLI Help Examples (packages/cli/src/args.rs, packages/cli/src/commands/stack.rs, packages/cli/src/main.rs)**: Added `--unified` (alias `--route`) flag and help examples to `proxync stack` to provide CLI parity with Desktop Studio path routing, and restored route separator arrows (`→`) in `Dialogs.tsx`. Added CLI parsing unit test.
+- **Modified Files**:
+  - packages/cli/src/commands/stack.rs
+  - packages/cli/src/commands/manage.rs
+  - packages/cli/src/commands/mod.rs
+  - packages/cli/src/args.rs
+  - packages/cli/src/commands/tunnel.rs
+  - packages/cli/src/commands/serve.rs
+  - packages/cli/src/main.rs
+  - packages/core/src/proxy.rs
+  - packages/core/src/registry.rs
+  - packages/core/src/recon.rs
+  - packages/desktop/src-tauri/src/lib.rs
+  - packages/desktop/src-tauri/src/proxy.rs
+  - packages/desktop/src/lib/types.ts
+  - packages/desktop/src/components/views/Dialogs.tsx
+  - packages/desktop/src/components/views/WorkspaceDashboardView.tsx
+  - packages/desktop/src/components/views/ProcessView.tsx
+  - packages/desktop/src/components/views/WelcomeView.tsx
+  - packages/desktop/src/App.tsx
+  - packages/desktop/tsconfig.json
+  - CHANGELOG.md
+  - .agents/changelog.json
+  - .github/assets/pr-331/screenshot_01_workspace_dashboard_launch_stack_button.png
+  - .github/assets/pr-331/screenshot_02_launch_stack_dialog_overview.png
+  - .github/assets/pr-331/screenshot_03_launch_stack_dialog_path_routing_configured.png
+  - .github/assets/pr-331/screenshot_04_desktop_studio_unified_tunnel_routes.png
+  - .github/assets/pr-331/screenshot_05_workspace_dashboard_active_tunnel_pill.png
+  - .github/assets/pr-331/screenshot_06_browser_hit_frontend_root.png
+  - .github/assets/pr-331/screenshot_07_browser_hit_backend_api.png
+- **Verification**:
+  - Rebased and merged `develop` (including #340 Windows kernel TCP table port scanning and v0.2.6 version bump).
+  - cargo check --manifest-path packages/core/Cargo.toml: passed with 0 errors.
+  - cargo check --manifest-path packages/cli/Cargo.toml: passed with 0 errors.
+  - cargo check --manifest-path packages/desktop/src-tauri/Cargo.toml: passed with 0 errors.
+  - cargo test --manifest-path packages/core/Cargo.toml: passed all 67 unit tests + 1 doc-test (including `test_path_router_end_to_end`, `test_path_router_chunked_request_body_forwarded`, `test_stop_proxy_by_listen_port`, `test_path_router_duplicate_prefix_rejection`, `test_tunnel_entry_routes_serialization`).
+  - cargo test --manifest-path packages/cli/Cargo.toml: passed all 38 unit tests (including `test_cli_parsing_stack_unified`, `test_preprocess_cli_args_route_flag_routes_to_tunnel`).
+  - npm --prefix packages/desktop run build (tsc && vite build): passed with 0 errors (54 modules transformed).
+  - Automated Headless Chrome GUI QA (mocked Tauri IPC against production `dist/`): passed all 7 checks with 0 runtime/console errors (`LaunchStackDialog` duplicate prefix guard & `Make Root`, `In Active Stack` non-destructive chip, `ProcessView` subpath URL & hidden Share buttons, `STANDBY (STACK)` propagation, `Stop Stack` confirmation modal, and `DomainSelectDialog` duplicate guard).
+  - Live manual dogfooding (CLI): Verified `proxync stack web:3000 api:8080` with tagged stream logging (`[web]`, `[api]`) and `proxync tunnel 3000 --route /:3000 --route /api:8080` single unified URL multiplexer against real running servers.
+  - Live manual dogfooding (GUI): Verified Desktop Studio `⚡ Launch Stack` header action, `LaunchStackDialog` multi-port path router configuration, and live browser hits to unified tunnel URL routing `/` to Frontend (:3000) and `/api` to Backend (:8080). Visual proof screenshots saved to `.github/assets/pr-331/`.
+
+---
+
 ## [chore/sync-npm-deps-from-381] - 2027-01-01 (Sync Desktop npm Dependencies and Root Lockfile)
 - **Summary**:
   - **Desktop npm Dependency Upgrades (`packages/desktop/package.json`)**: Applied the 7 updates from Dependabot PR #381 (`@tauri-apps/api` `^2.13.0`, `@tauri-apps/plugin-dialog` `^2.9.0`, `@tauri-apps/cli` `^2.13.1`, `@types/react` `^19.3.4`, `@vitejs/plugin-react` `^6.3.1`, `typescript` `~7.1.2`, `vite` `^8.4.4`), superseding both PR #381 and PR #378 (`vite 8.3.7` targeting `main`).

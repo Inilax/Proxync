@@ -4,7 +4,7 @@ mod ui;
 
 use args::*;
 use clap::Parser;
-use commands::{inspect::*, logs::*, manage::*, scan::*, serve::*, system::*, tunnel::*};
+use commands::{inspect::*, logs::*, manage::*, scan::*, serve::*, stack::*, system::*, tunnel::*};
 use proxync_core::recon::scan_processes;
 use ui::*;
 
@@ -22,6 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Some(Commands::Scan(args)) => handle_scan(args).await?,
         Some(Commands::Tunnel(args)) => handle_tunnel(args).await?,
+        Some(Commands::Stack(args)) => handle_stack(args).await?,
         Some(Commands::Inspect(args)) => handle_proxy(args).await?,
         Some(Commands::Serve(args)) => handle_serve(args).await?,
         Some(Commands::Ps) => handle_ps().await?,
@@ -83,6 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     no_log: false,
                     force: false,
                     daemon_worker: false,
+                    routes: None,
                 }).await?;
             } else {
                 let selected = interactive_port_picker(&procs)?;
@@ -99,6 +101,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     no_log: false,
                     force: false,
                     daemon_worker: false,
+                    routes: None,
                 }).await?;
             }
         }
@@ -328,6 +331,27 @@ mod tests {
     }
 
     #[test]
+    fn test_cli_parsing_stack_unified() {
+        let cli = Cli::try_parse_from(["proxync", "stack", "3000", "8080", "--unified"]).expect("parse stack unified");
+        match cli.command {
+            Some(Commands::Stack(s)) => {
+                assert!(s.unified);
+                assert_eq!(s.services, vec!["3000", "8080"]);
+            }
+            _ => panic!("expected stack command"),
+        }
+
+        let cli_alias = Cli::try_parse_from(["proxync", "stack", "web:3000", "api:8080", "--route"]).expect("parse stack route alias");
+        match cli_alias.command {
+            Some(Commands::Stack(s)) => {
+                assert!(s.unified);
+                assert_eq!(s.services, vec!["web:3000", "api:8080"]);
+            }
+            _ => panic!("expected stack command"),
+        }
+    }
+
+    #[test]
     fn test_is_tunnel_closure_log_line() {
         assert!(is_tunnel_closure_log_line("[2026-10-01T17:18:24.611Z] [INFO] [TUNNEL] Closed tunnel for port 4000", 4000));
         assert!(is_tunnel_closure_log_line("[2026-10-01T17:18:24.611Z] [INFO] [TUNNEL] Stopped tunnel on port 4000 (PID 123) via CLI", 4000));
@@ -462,6 +486,16 @@ mod tests {
         let raw = vec!["proxync".into(), "./some_subfolder".into()];
         let processed = preprocess_cli_args(raw);
         assert_eq!(processed, vec!["proxync", "serve", "./some_subfolder"]);
+    }
+
+    #[test]
+    fn test_preprocess_cli_args_route_flag_routes_to_tunnel() {
+        let raw = vec!["proxync".into(), "--route".into(), "/api:8080".into(), "--route".into(), "/:3000".into()];
+        let processed = preprocess_cli_args(raw);
+        assert_eq!(processed, vec!["proxync", "tunnel", "--route", "/api:8080", "--route", "/:3000"]);
+
+        let raw_eq = vec!["proxync".into(), "--route=/api:8080".into()];
+        assert_eq!(preprocess_cli_args(raw_eq), vec!["proxync", "tunnel", "--route=/api:8080"]);
     }
 
     #[test]

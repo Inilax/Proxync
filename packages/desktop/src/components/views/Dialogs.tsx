@@ -55,7 +55,9 @@ export function DiscoverDialog({
         <div className="discovery-list">
           {processes.map((process) => {
             const activeTunnel = tunnels.find(
-              (t) => t.localPort === process.port && t.status === 'ACTIVE'
+              (t) =>
+                (t.status === 'ACTIVE' || t.status === 'STANDBY') &&
+                (t.localPort === process.port || t.routes?.some((r) => r.slice(r.lastIndexOf(':') + 1) === String(process.port)))
             );
             const isExposed = Boolean(activeTunnel);
 
@@ -161,20 +163,62 @@ export function DiscoverDialog({
 
 const LAST_AUTH_USERNAME_KEY = 'proxync_last_tunnel_username';
 
+function normalizeRoutePrefix(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '/';
+  const withSlash = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  // Collapse leading slashes to prevent protocol-relative open redirects (//host)
+  const safe = `/${withSlash.replace(/^\/+/, '')}`;
+  return safe.length > 1 ? safe.replace(/\/+$/, '') || '/' : safe;
+}
+
+function getRoutePrefixError(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return 'Prefix is required';
+  if (trimmed.startsWith('//')) return "Prefix cannot start with '//'";
+  if (/[\s?#]/.test(trimmed)) return "Prefix cannot contain whitespace, '?', or '#'";
+  return null;
+}
+
+function findDuplicatePrefixes(prefixes: string[]): string[] {
+  const counts = new Map<string, number>();
+  for (const p of prefixes) {
+    counts.set(p, (counts.get(p) || 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .filter(([, count]) => count > 1)
+    .map(([pfx]) => pfx);
+}
+
 export function DomainSelectDialog({
   process,
   domains,
+  processes = [],
+  tunnels = [],
+  isViteProcess,
   onClose,
   onConfirm,
 }: {
   process: ProcessCandidate;
   domains: any[];
+  processes?: ProcessCandidate[];
+  tunnels?: Tunnel[];
+  isViteProcess?: (process: ProcessCandidate) => boolean;
   onClose: () => void;
-  onConfirm: (customDomainOrOption: string, basicAuth?: BasicAuthConfig) => void;
+  onConfirm: (customDomainOrOption: string, basicAuth?: BasicAuthConfig, routes?: string[]) => void;
 }) {
   useEscape(onClose);
+  const otherProcesses = (processes || []).filter((p) => p.port !== process.port);
+  const findActiveTunnelForPort = (port: number) =>
+    tunnels.find(
+      (t) =>
+        (t.status === 'ACTIVE' || t.status === 'STANDBY') &&
+        (t.localPort === port || t.routes?.some((r) => r.slice(r.lastIndexOf(':') + 1) === String(port)))
+    );
   const [selectedDomain, setSelectedDomain] = useState<string>('proxync_native');
   const [authEnabled, setAuthEnabled] = useState<boolean>(false);
+  const [routingEnabled, setRoutingEnabled] = useState<boolean>(false);
+  const [extraRoutes, setExtraRoutes] = useState<Array<{ prefix: string; port: number | string }>>([]);
   const [authUsername, setAuthUsername] = useState<string>(() => {
     try {
       return localStorage.getItem(LAST_AUTH_USERNAME_KEY) || 'dev';
@@ -186,9 +230,47 @@ export function DomainSelectDialog({
   const [authPassword, setAuthPassword] = useState<string>('');
   const [showPassword, setShowPassword] = useState<boolean>(false);
 
+  const domainDuplicatePrefixes = routingEnabled
+    ? findDuplicatePrefixes([
+        '/',
+        ...extraRoutes
+          .filter((r) => r.prefix.trim().length > 0)
+          .map((r) => normalizeRoutePrefix(r.prefix)),
+      ])
+    : [];
+  const hasDuplicateDomainRoutes = domainDuplicatePrefixes.length > 0;
+  const routePortCounts = new Map<number, number>();
+  if (routingEnabled) {
+    routePortCounts.set(process.port, 1);
+    for (const r of extraRoutes) {
+      const pt = Number(r.port);
+      if (Number.isInteger(pt) && pt >= 1 && pt <= 65535) {
+        routePortCounts.set(pt, (routePortCounts.get(pt) || 0) + 1);
+      }
+    }
+  }
+  const domainRouteErrors = routingEnabled
+    ? extraRoutes.map((r) => {
+        const prefixErr = getRoutePrefixError(r.prefix);
+        if (prefixErr) return prefixErr;
+        const pt = Number(r.port);
+        if (!String(r.port).trim() || !Number.isInteger(pt) || pt < 1 || pt > 65535) {
+          return 'Enter a valid port (1-65535)';
+        }
+        if ((routePortCounts.get(pt) || 0) > 1) {
+          return `Port :${pt} is already assigned`;
+        }
+        return null;
+      })
+    : [];
+  const firstRouteError = domainRouteErrors.find((e) => e !== null) || null;
+  const hasInvalidDomainRoutes = hasDuplicateDomainRoutes || firstRouteError !== null;
+
   useEffect(() => {
     setAuthEnabled(false);
     setAuthPassword('');
+    setRoutingEnabled(false);
+    setExtraRoutes([]);
   }, [process.id, process.port]);
 
   // ponytail: ephemeral in-memory password generator and dialog-scoped credentials caching.
@@ -553,6 +635,223 @@ export function DomainSelectDialog({
             )}
           </div>
 
+          {/* Path-Based Multi-Port Routing (Microservices) Accordion */}
+          <div style={{
+            marginTop: '10px',
+            marginBottom: '4px',
+            background: routingEnabled ? 'color-mix(in srgb, var(--color-primary) 8%, var(--color-surface-container-high))' : 'var(--color-surface-container-high)',
+            border: routingEnabled ? '1px solid color-mix(in srgb, var(--color-primary) 35%, transparent)' : '1px solid var(--color-outline-variant)',
+            borderRadius: '8px',
+            padding: '10px 14px',
+            transition: 'all var(--dur-fast) var(--ease)',
+          }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                cursor: 'pointer',
+                userSelect: 'none',
+              }}
+              onClick={() => setRoutingEnabled(!routingEnabled)}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <span style={{ fontSize: '16px' }}>🔀</span>
+                <div style={{ display: 'flex', flexDirection: 'column' }}>
+                  <strong style={{ fontSize: '12px', color: routingEnabled ? 'var(--color-primary)' : 'var(--color-on-surface)' }}>
+                    Multi-Port Path Routing (Microservices)
+                  </strong>
+                  <span style={{ fontSize: '10px', color: 'var(--color-on-surface-variant)' }}>
+                    Multiplex backend API or extra ports through this single URL (no CORS)
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={routingEnabled}
+                aria-label="Toggle Path Routing"
+                style={{
+                  width: '34px',
+                  height: '18px',
+                  borderRadius: '10px',
+                  background: routingEnabled ? 'var(--color-primary)' : 'var(--color-outline-variant)',
+                  position: 'relative',
+                  transition: 'background 0.2s',
+                  cursor: 'pointer',
+                  flexShrink: 0,
+                  border: 'none',
+                  padding: 0,
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setRoutingEnabled(!routingEnabled);
+                }}
+              >
+                <div style={{
+                  width: '14px',
+                  height: '14px',
+                  borderRadius: '50%',
+                  background: 'var(--color-on-primary, #ffffff)',
+                  position: 'absolute',
+                  top: '2px',
+                  left: routingEnabled ? '18px' : '2px',
+                  transition: 'left 0.2s',
+                }} />
+              </button>
+            </div>
+            {routingEnabled && (
+              <div style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px solid color-mix(in srgb, var(--color-outline-variant) 40%, transparent)', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 8px', background: 'var(--color-surface-container-lowest)', borderRadius: '6px', fontSize: '11px', border: '1px solid var(--color-outline-variant)' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <span className="font-mono text-primary font-bold">/</span>
+                    <span className="text-on-surface-variant text-[10px]">→</span>
+                    <span className="font-mono font-bold text-on-surface">:{process.port}</span>
+                    <span className="text-[10px] text-on-surface-variant">({process.name})</span>
+                  </div>
+                  <span className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded bg-primary/10 text-primary font-bold">
+                    Primary Root
+                  </span>
+                </div>
+                {extraRoutes.map((rt, idx) => {
+                  const isDup = rt.prefix.trim().length > 0 && domainDuplicatePrefixes.includes(normalizeRoutePrefix(rt.prefix));
+                  const ptNum = Number(rt.port);
+                  const isPortInvalid = Boolean(domainRouteErrors[idx]) && (
+                    !String(rt.port).trim() || !Number.isInteger(ptNum) || ptNum < 1 || ptNum > 65535 || (routePortCounts.get(ptNum) || 0) > 1
+                  );
+                  return (
+                  <div key={idx} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <input
+                      type="text"
+                      className="input-field"
+                      placeholder="/api"
+                      value={rt.prefix}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setExtraRoutes((curr) => curr.map((r, i) => i === idx ? { ...r, prefix: val } : r));
+                      }}
+                      style={{ flex: 1, fontSize: '11px', padding: '5px 8px', borderRadius: '6px', background: 'var(--color-surface-container-lowest)', border: isDup || Boolean(getRoutePrefixError(rt.prefix)) ? '1px solid #ef4444' : '1px solid var(--color-outline-variant)', color: isDup || Boolean(getRoutePrefixError(rt.prefix)) ? '#f87171' : 'var(--color-on-surface)' }}
+                    />
+                    <span style={{ fontSize: '11px', color: 'var(--color-on-surface-variant)' }}>→</span>
+                    <input
+                      type="number"
+                      className="input-field"
+                      placeholder="8080"
+                      value={rt.port}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setExtraRoutes((curr) => curr.map((r, i) => i === idx ? { ...r, port: val } : r));
+                      }}
+                      style={{ width: '80px', fontSize: '11px', padding: '5px 8px', borderRadius: '6px', background: 'var(--color-surface-container-lowest)', border: isPortInvalid ? '1px solid #ef4444' : '1px solid var(--color-outline-variant)', color: isPortInvalid ? '#f87171' : 'var(--color-on-surface)' }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setExtraRoutes((curr) => curr.filter((_, i) => i !== idx))}
+                      style={{ background: 'none', border: 'none', color: 'var(--color-error)', cursor: 'pointer', padding: '4px', display: 'flex', alignItems: 'center' }}
+                      title="Remove route"
+                    >
+                      <span className="material-symbols-outlined" style={{ fontSize: '15px' }}>close</span>
+                    </button>
+                  </div>
+                  );
+                })}
+                {otherProcesses.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '2px' }}>
+                    <span style={{ fontSize: '10px', color: 'var(--color-on-surface-variant)', fontWeight: 600 }}>
+                      Quick Add Other Running Servers:
+                    </span>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
+                      {otherProcesses.map((p) => {
+                        const defaultPrefix = p.name.toLowerCase().includes('api') ? '/api' : `/${p.name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'service'}`;
+                        const isAdded = extraRoutes.some((r) => Number(r.port) === p.port);
+                        const existingT = findActiveTunnelForPort(p.port);
+                        const isVite = Boolean(isViteProcess?.(p));
+                        const disabled = isAdded || Boolean(existingT) || isVite;
+                        const statusNote = existingT
+                          ? (existingT.localPort === p.port ? 'Already Live' : 'In Active Stack')
+                          : isVite
+                            ? 'Vite Unsupported'
+                            : null;
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            disabled={disabled}
+                            onClick={() => {
+                              if (!disabled) {
+                                setExtraRoutes((curr) => [...curr, { prefix: defaultPrefix, port: p.port }]);
+                              }
+                            }}
+                            style={{
+                              fontSize: '10px',
+                              fontFamily: 'monospace',
+                              padding: '3px 8px',
+                              borderRadius: '4px',
+                              background: disabled ? 'var(--color-surface-container-lowest)' : 'var(--color-surface-container-highest)',
+                              border: '1px solid var(--color-outline-variant)',
+                              color: disabled ? 'var(--color-on-surface-variant)' : 'var(--color-primary)',
+                              opacity: disabled && !isAdded ? 0.65 : 1,
+                              cursor: disabled ? 'default' : 'pointer',
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                            }}
+                          >
+                            <span>{isAdded ? '✓' : statusNote ? '•' : '+'}</span>
+                            <span>{p.name} (:{p.port}) {statusNote ? `(${statusNote})` : `as ${defaultPrefix}`}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setExtraRoutes((curr) => [...curr, { prefix: '/api', port: '' }])}
+                  style={{
+                    background: 'none',
+                    border: '1px dashed var(--color-outline-variant)',
+                    borderRadius: '6px',
+                    padding: '4px 8px',
+                    color: 'var(--color-primary)',
+                    fontSize: '11px',
+                    cursor: 'pointer',
+                    marginTop: '2px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: '4px',
+                  }}
+                >
+                  <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>add</span>
+                  <span>Add Route Prefix</span>
+                </button>
+                {(hasDuplicateDomainRoutes || firstRouteError) && (
+                  <div style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    padding: '6px 10px',
+                    borderRadius: '6px',
+                    background: 'rgba(239, 68, 68, 0.12)',
+                    border: '1px solid rgba(239, 68, 68, 0.35)',
+                    color: '#f87171',
+                    fontSize: '10.5px',
+                    fontWeight: 500,
+                  }}>
+                    <span className="material-symbols-outlined text-[15px]">error</span>
+                    <span>
+                      {hasDuplicateDomainRoutes ? (
+                        <>Duplicate route prefix <strong>{domainDuplicatePrefixes.join(', ')}</strong>. Each route must be unique.</>
+                      ) : (
+                        firstRouteError
+                      )}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
           <div className="domain-desc-box">
             {getDescription()}
           </div>
@@ -562,10 +861,10 @@ export function DomainSelectDialog({
           <button className="btn-ghost" onClick={onClose}>Cancel</button>
           <button
             className="btn-primary"
-            disabled={authEnabled && (!authUsername.trim() || !authPassword.trim())}
-            style={authEnabled && (!authUsername.trim() || !authPassword.trim()) ? { opacity: 0.5, cursor: 'not-allowed' } : undefined}
+            disabled={(authEnabled && (!authUsername.trim() || !authPassword.trim())) || hasInvalidDomainRoutes}
+            style={(authEnabled && (!authUsername.trim() || !authPassword.trim())) || hasInvalidDomainRoutes ? { opacity: 0.5, cursor: 'not-allowed' } : undefined}
             onClick={() => {
-              if (authEnabled && (!authUsername.trim() || !authPassword.trim())) return;
+              if ((authEnabled && (!authUsername.trim() || !authPassword.trim())) || hasInvalidDomainRoutes) return;
               if (authEnabled) {
                 try {
                   localStorage.setItem(LAST_AUTH_USERNAME_KEY, authUsername.trim());
@@ -577,7 +876,16 @@ export function DomainSelectDialog({
                 authEnabled && authUsername.trim() && authPassword.trim()
                   ? { enabled: true, username: authUsername.trim(), password: authPassword.trim() }
                   : undefined;
-              onConfirm(selectedDomain, basicAuth);
+              const validExtra = routingEnabled
+                ? extraRoutes
+                    .filter((r) => {
+                      const pt = Number(r.port);
+                      return r.prefix.trim() && Number.isInteger(pt) && pt >= 1 && pt <= 65535;
+                    })
+                    .map((r) => `${normalizeRoutePrefix(r.prefix)}:${Number(r.port)}`)
+                : [];
+              const routes = validExtra.length > 0 ? [`/:${process.port}`, ...validExtra] : undefined;
+              onConfirm(selectedDomain, basicAuth, routes);
             }}
           >
             {selectedDomain === 'custom_subdomain_unconnected' ? 'Connect Subdomain' : 'Go Live'}
@@ -735,3 +1043,296 @@ export function ConfirmPurgeDialog({
   );
 }
 
+/* ────────────────── Launch Stack Dialog ────────────────── */
+export function LaunchStackDialog({
+  processes,
+  tunnels = [],
+  isViteProcess,
+  onClose,
+  onLaunchIndividual,
+  onLaunchUnified,
+}: {
+  processes: ProcessCandidate[];
+  tunnels?: Tunnel[];
+  isViteProcess?: (process: ProcessCandidate) => boolean;
+  onClose: () => void;
+  onLaunchIndividual: (selected: ProcessCandidate[]) => void;
+  onLaunchUnified: (primary: ProcessCandidate, routes: string[]) => void;
+}) {
+  useEscape(onClose);
+  const findActiveTunnel = (port: number) =>
+    tunnels.find(
+      (t) =>
+        (t.status === 'ACTIVE' || t.status === 'STANDBY') &&
+        (t.localPort === port || t.routes?.some((r) => r.slice(r.lastIndexOf(':') + 1) === String(port)))
+    );
+  const isProcDisabled = (p: ProcessCandidate) =>
+    Boolean(findActiveTunnel(p.port)) || Boolean(isViteProcess?.(p));
+  const eligibleProcesses = processes.filter((p) => !isProcDisabled(p));
+
+  const [mode, setMode] = useState<'unified' | 'individual'>('unified');
+  const [selectedIds, setSelectedIds] = useState<string[]>(() => eligibleProcesses.map((p) => p.id));
+  const [primaryPort, setPrimaryPort] = useState<number>(() => {
+    const web = eligibleProcesses.find((p) => [3000, 5173, 8080, 8000].includes(p.port));
+    return web ? web.port : (eligibleProcesses[0]?.port ?? processes[0]?.port ?? 3000);
+  });
+  const [customPrefixes, setCustomPrefixes] = useState<Record<number, string>>(() => {
+    const init: Record<number, string> = {};
+    for (const p of processes) {
+      if (p.port === primaryPort) {
+        init[p.port] = '/';
+      } else if (p.name.toLowerCase().includes('api') || p.port === 8080 || p.port === 8000) {
+        init[p.port] = '/api';
+      } else {
+        init[p.port] = `/${p.name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'service'}`;
+      }
+    }
+    return init;
+  });
+  const toggleSelect = (id: string) => {
+    setSelectedIds((curr) => curr.includes(id) ? curr.filter((i) => i !== id) : [...curr, id]);
+  };
+  const selectedProcesses = processes.filter((p) => selectedIds.includes(p.id));
+  const effectivePrimary = selectedProcesses.find((p) => p.port === primaryPort) || selectedProcesses[0];
+
+  // Validate duplicate path prefixes in unified routing mode
+  const prefixMap = new Map<number, string>();
+  if (mode === 'unified') {
+    for (const p of selectedProcesses) {
+      if (effectivePrimary && p.port === effectivePrimary.port) {
+        prefixMap.set(p.port, '/');
+      } else {
+        const defaultPfx = `/${p.name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'service'}`;
+        const raw = customPrefixes[p.port] ?? defaultPfx;
+        prefixMap.set(p.port, normalizeRoutePrefix(raw));
+      }
+    }
+  }
+  const duplicatePrefixes = mode === 'unified' ? findDuplicatePrefixes(Array.from(prefixMap.values())) : [];
+  const hasDuplicatePrefixes = duplicatePrefixes.length > 0;
+  const stackPrefixError = mode === 'unified'
+    ? selectedProcesses
+        .filter((p) => !effectivePrimary || p.port !== effectivePrimary.port)
+        .map((p) => getRoutePrefixError(customPrefixes[p.port] ?? `/${p.name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'service'}`))
+        .find((e) => e !== null) || null
+    : null;
+  const hasInvalidStackPrefixes = hasDuplicatePrefixes || stackPrefixError !== null;
+
+  return (
+    <div className="dialog-backdrop glass" onClick={onClose}>
+      <section className="discover-dialog domain-select-dialog slide-up" onClick={(e) => e.stopPropagation()}>
+        <header>
+          <div>
+            <h2>Launch Microservices Stack</h2>
+            <p>Orchestrate <strong>{processes.length} detected servers</strong> into live cloud tunnels.</p>
+          </div>
+          <button className="icon-btn" onClick={onClose}>{Icons.x}</button>
+        </header>
+        <div className="dialog-body" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          <div>
+            <label className="field-label">Stack Orchestration Mode</label>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+              <div
+                onClick={() => setMode('unified')}
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: '8px',
+                  border: mode === 'unified' ? '1px solid var(--color-primary)' : '1px solid var(--color-outline-variant)',
+                  background: mode === 'unified' ? 'color-mix(in srgb, var(--color-primary) 12%, transparent)' : 'var(--color-surface-container-high)',
+                  cursor: 'pointer',
+                  transition: 'all 0.2s',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
+                  <span style={{ fontSize: '16px' }}>🔀</span>
+                  <strong style={{ fontSize: '12px', color: mode === 'unified' ? 'var(--color-primary)' : 'var(--color-on-surface)' }}>Unified URL</strong>
+                </div>
+                <p style={{ fontSize: '10px', color: 'var(--color-on-surface-variant)', lineHeight: 1.3 }}>
+                  1 public URL with path routing (e.g. <code>/</code> and <code>/api</code>). Zero CORS issues.
+                </p>
+              </div>
+              <div
+                onClick={() => setMode('individual')}
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: '8px',
+                  border: mode === 'individual' ? '1px solid var(--color-primary)' : '1px solid var(--color-outline-variant)',
+                  background: mode === 'individual' ? 'color-mix(in srgb, var(--color-primary) 12%, transparent)' : 'var(--color-surface-container-high)',
+                  cursor: 'pointer',
+                  transition: 'all 0.2s',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
+                  <span style={{ fontSize: '16px' }}>🌐</span>
+                  <strong style={{ fontSize: '12px', color: mode === 'individual' ? 'var(--color-primary)' : 'var(--color-on-surface)' }}>Separate Subdomains</strong>
+                </div>
+                <p style={{ fontSize: '10px', color: 'var(--color-on-surface-variant)', lineHeight: 1.3 }}>
+                  Each service gets its own independent public subdomain. Like <code>proxync stack</code>.
+                </p>
+              </div>
+            </div>
+          </div>
+          <div>
+            <label className="field-label">Select Services to Include</label>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              {processes.map((proc) => {
+                const existingTunnel = findActiveTunnel(proc.port);
+                const isVite = Boolean(isViteProcess?.(proc));
+                const isDisabled = Boolean(existingTunnel) || isVite;
+                const isSelected = !isDisabled && selectedIds.includes(proc.id);
+                const isPrimary = Boolean(effectivePrimary && proc.port === effectivePrimary.port);
+                return (
+                  <div
+                    key={proc.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '8px 12px',
+                      borderRadius: '8px',
+                      background: 'var(--color-surface-container-high)',
+                      border: '1px solid var(--color-outline-variant)',
+                      opacity: isDisabled ? 0.65 : 1,
+                    }}
+                  >
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: isDisabled ? 'not-allowed' : 'pointer', flex: 1, minWidth: 0 }}>
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        disabled={isDisabled}
+                        onChange={() => { if (!isDisabled) toggleSelect(proc.id); }}
+                        style={{ cursor: isDisabled ? 'not-allowed' : 'pointer' }}
+                      />
+                      <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+                        <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-on-surface)', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                          <span>{proc.name} <span style={{ color: 'var(--color-primary)', fontFamily: 'monospace' }}>:{proc.port}</span></span>
+                          {existingTunnel && (
+                            <span style={{ fontSize: '9px', fontFamily: 'monospace', padding: '1px 5px', borderRadius: '4px', background: 'rgba(16, 185, 129, 0.15)', color: '#34d399', border: '1px solid rgba(16, 185, 129, 0.3)' }}>
+                              {existingTunnel.localPort === proc.port ? 'Already Live' : 'In Active Stack'}
+                            </span>
+                          )}
+                          {!existingTunnel && isVite && (
+                            <span style={{ fontSize: '9px', fontFamily: 'monospace', padding: '1px 5px', borderRadius: '4px', background: 'rgba(245, 158, 11, 0.15)', color: '#fbbf24', border: '1px solid rgba(245, 158, 11, 0.3)' }}>
+                              Vite Unsupported
+                            </span>
+                          )}
+                        </span>
+                        <span style={{ fontSize: '10px', color: 'var(--color-on-surface-variant)' }}>
+                          {proc.framework || 'Local service'}
+                        </span>
+                      </div>
+                    </label>
+                    {mode === 'unified' && isSelected && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        {isPrimary ? (
+                          <span style={{ fontSize: '10px', fontFamily: 'monospace', fontWeight: 'bold', color: 'var(--color-primary)', background: 'color-mix(in srgb, var(--color-primary) 15%, transparent)', padding: '2px 6px', borderRadius: '4px' }}>
+                            Root (/)
+                          </span>
+                        ) : (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                            <span style={{ fontSize: '10px', color: 'var(--color-on-surface-variant)' }}>Path:</span>
+                            <input
+                              type="text"
+                              value={customPrefixes[proc.port] ?? `/${proc.name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'service'}`}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setCustomPrefixes((c) => ({ ...c, [proc.port]: val }));
+                              }}
+                              style={{
+                                width: '70px',
+                                fontSize: '10px',
+                                fontFamily: 'monospace',
+                                padding: '3px 6px',
+                                borderRadius: '4px',
+                                background: 'var(--color-surface-container-lowest)',
+                                border: duplicatePrefixes.includes(prefixMap.get(proc.port) ?? '') || Boolean(getRoutePrefixError(customPrefixes[proc.port] ?? `/${proc.name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'service'}`)) ? '1px solid #ef4444' : '1px solid var(--color-outline-variant)',
+                                color: duplicatePrefixes.includes(prefixMap.get(proc.port) ?? '') || Boolean(getRoutePrefixError(customPrefixes[proc.port] ?? `/${proc.name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'service'}`)) ? '#f87171' : 'var(--color-on-surface)',
+                              }}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const oldPrimary = effectivePrimary;
+                                setPrimaryPort(proc.port);
+                                setCustomPrefixes((c) => {
+                                  const next = { ...c, [proc.port]: '/' };
+                                  if (oldPrimary && oldPrimary.port !== proc.port && (next[oldPrimary.port] === '/' || !next[oldPrimary.port])) {
+                                    next[oldPrimary.port] = `/${oldPrimary.name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'service'}`;
+                                  }
+                                  return next;
+                                });
+                              }}
+                              style={{
+                                fontSize: '9px',
+                                background: 'none',
+                                border: 'none',
+                                color: 'var(--color-on-surface-variant)',
+                                cursor: 'pointer',
+                                textDecoration: 'underline',
+                              }}
+                              title="Make this server the root (/)"
+                            >
+                              Make Root
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+          {mode === 'unified' && hasInvalidStackPrefixes && (
+            <div style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '8px',
+              padding: '8px 12px',
+              borderRadius: '8px',
+              background: 'rgba(239, 68, 68, 0.12)',
+              border: '1px solid rgba(239, 68, 68, 0.35)',
+              color: '#f87171',
+              fontSize: '11px',
+              fontWeight: 500,
+            }}>
+              <span className="material-symbols-outlined text-[16px]">error</span>
+              <span>
+                {hasDuplicatePrefixes ? (
+                  <>Duplicate route prefix <strong>{duplicatePrefixes.join(', ')}</strong> specified for multiple services. Each service must have a unique path prefix.</>
+                ) : (
+                  stackPrefixError
+                )}
+              </span>
+            </div>
+          )}
+        </div>
+        <div className="dialog-footer">
+          <button className="btn-ghost" onClick={onClose}>Cancel</button>
+          <button
+            className="btn-primary"
+            disabled={selectedProcesses.length === 0 || (mode === 'unified' && hasInvalidStackPrefixes)}
+            title={hasInvalidStackPrefixes ? 'Resolve invalid or duplicate path prefixes before launching' : undefined}
+            onClick={() => {
+              if (mode === 'individual') {
+                onLaunchIndividual(selectedProcesses);
+              } else if (effectivePrimary) {
+                const routes: string[] = [`/:${effectivePrimary.port}`];
+                for (const p of selectedProcesses) {
+                  if (p.port !== effectivePrimary.port) {
+                    const cleanPfx = prefixMap.get(p.port) ?? normalizeRoutePrefix(`/${p.name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'service'}`);
+                    routes.push(`${cleanPfx}:${p.port}`);
+                  }
+                }
+                onLaunchUnified(effectivePrimary, routes);
+              }
+              onClose();
+            }}
+          >
+            Launch {selectedProcesses.length} Services
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}
