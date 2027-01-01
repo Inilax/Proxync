@@ -16,9 +16,9 @@ updates:
         patterns:
           - "*"
 
-  # Maintain dependencies for desktop npm workspace
+  # Maintain dependencies for desktop npm workspace (uses root package.json workspaces + package-lock.json)
   - package-ecosystem: "npm"
-    directory: "/packages/desktop"
+    directory: "/"
     target-branch: "develop"
     schedule:
       interval: "cron"

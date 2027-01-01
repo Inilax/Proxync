@@ -2,6 +2,27 @@
 
 All notable changes to the Proxync workspace studio project are documented here.
 
+## [fix/cookie-security-and-lockfile-sync] - 2026-12-13 (Cookie 0.18.3 Upgrade, Cross-Crate sha2 0.11.3 Sync, and Dependabot/CI Hardening)
+- **Summary**:
+  - **Cookie 0.18.3 Upgrade (`packages/desktop/src-tauri/Cargo.lock`)**: Upgraded transitive `cookie` from `0.18.2` to `0.18.3` (`GHSA-8wcq-xq25-7fhm` — uses OS RNG nonces for private cookies; `private` feature is unused in Proxync) directly on `develop`, replacing PR #360 which was branched off `main`.
+  - **Cross-Crate `sha2` 0.11.3 Lockfile Synchronization (`packages/cli/Cargo.lock`, `packages/desktop/src-tauri/Cargo.lock`)**: Synchronized `sha2` from `0.11.1` to `0.11.3` across `proxync-cli` and `proxync-desktop` to match `proxync-core` (PR #373), ensuring released CLI and desktop binaries compile against the patched `sha2` crate.
+  - **Dependabot npm Workspace Fix (`.github/dependabot.yml`)**: Pointed the `npm` ecosystem block from `/packages/desktop` to `/` so Dependabot reads root `package.json` workspaces and updates root `package-lock.json` in lockstep with `packages/desktop/package.json`.
+  - **Fast CI Coverage & Lock Enforcement (`.github/workflows/ci.yml`)**: Included `.github/workflows/ci.yml` in `dorny/paths-filter` `frontend`/`backend` filters so workflow runner/toolchain bumps execute in PR CI, and enforced `--locked` on `cargo test` steps across `core`, `cli`, and `desktop/src-tauri`.
+- **Modified Files**:
+  - `.github/dependabot.yml`
+  - `.github/workflows/ci.yml`
+  - `packages/cli/Cargo.lock`
+  - `packages/desktop/src-tauri/Cargo.lock`
+  - `CHANGELOG.md`
+  - `.agents/changelog.json`
+- **Verification**:
+  - `cargo check --locked --offline --manifest-path packages/desktop/src-tauri/Cargo.toml --all-targets` & `cargo test --locked --offline --manifest-path packages/desktop/src-tauri/Cargo.toml`: passed cleanly (`cookie v0.18.3`, `sha2 v0.11.3`, 0 errors).
+  - `cargo check --locked --offline --manifest-path packages/cli/Cargo.toml --all-targets` & `cargo test --locked --offline --manifest-path packages/cli/Cargo.toml`: passed all 36 CLI unit tests (`sha2 v0.11.3`, 0 failures).
+  - `cargo check --locked --offline --manifest-path packages/core/Cargo.toml --all-targets` & `cargo test --locked --offline --manifest-path packages/core/Cargo.toml`: compiled cleanly; 59/60 unit tests passed (`test_win_get_extended_tcp_table` fails inside Windows AppContainer sandbox identically to baseline `origin/develop`).
+  - `npx tsc --noEmit` & `npm run build` in `packages/desktop`: passed with 0 errors.
+
+---
+
 ## [chore/sync-desktop-cargo-lock-sha2] - 2026-11-12 (Synchronize Desktop and CLI Cargo.lock with Core sha2 0.11 Dependency)
 - **Feature Summary**:
   - **Inter-Crate Lockfile Synchronization (`packages/desktop/src-tauri/Cargo.lock`, `packages/cli/Cargo.lock`)**: Synchronized desktop Tauri and CLI companion lockfiles with `proxync-core`'s upgraded `sha2 0.11.1` dependency (merged in PR #342). Explicitly disambiguated the build-time procedural macro dependency (`tauri-codegen` -> `sha2 0.10.9`) from the native runtime engine dependency (`proxync-core` -> `sha2 0.11.1`), and pruned legacy duplicate RustCrypto dependencies from CLI lockfile.
